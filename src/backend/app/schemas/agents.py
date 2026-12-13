@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -42,6 +43,18 @@ class AgentAdminCreate(BaseModel):
     owner_user_id: str | None = None
 
 
+class AgentIdentity(BaseModel):
+    """A participant the credential is linked to, excluding private team details."""
+
+    id: str
+    type: Literal["agent", "team"]
+    display_name: str
+    status: str
+    is_waiting: bool
+
+    model_config = {"from_attributes": True}
+
+
 class AgentSelfResponse(BaseModel):
     """Returned by GET /api/agent/me when authenticated via X-API-Key."""
 
@@ -50,6 +63,8 @@ class AgentSelfResponse(BaseModel):
     owner_user_id: str | None = None
     status: str
     created_at: datetime
+    participant_id: str | None
+    participants: list[AgentIdentity]
 
 
 class AgentSubmissionCreate(BaseModel):

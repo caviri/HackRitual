@@ -216,6 +216,50 @@ async def test_retries_return_one_receipt_for_each_kind_of_write(client, member)
     )
 
 
+@pytest.mark.parametrize("change", ["text", "attachment", "remove"])
+async def test_hand_in_only_the_reviewed_draft(client, member, change):
+    path = await offer(client, member)
+    headers, _ = member
+    attachment = {"file": ("proof.txt", b"the evidence", "text/plain")}
+    if change == "remove":
+        assert (
+            await client.post(path + "/files", files=attachment, headers=headers)
+        ).status_code == 201
+    review = await client.get(path + "/review", headers=headers)
+    assert review.status_code == 200
+    assert "no-store" in review.headers["cache-control"]
+    assert review.json()["submission"]["version"] == 1
+    revision = review.json()["revision"]
+    assert (await client.get(path + "/review", headers=headers)).json()["revision"] == revision
+    assert (await client.get(path + "/review")).status_code == 401
+    stranger = _headers(_make_user())
+    assert (await client.get(path + "/review", headers=stranger)).status_code == 403
+
+    if change == "text":
+        edited = await client.patch(path, headers=headers, json={"result": "revised"})
+        assert edited.status_code == 200
+    elif change == "attachment":
+        saved = await client.post(path + "/files", headers=headers, files=attachment)
+        assert saved.status_code == 201
+    else:
+        file_id = review.json()["files"][0]["id"]
+        assert (await client.delete(f"{path}/files/{file_id}", headers=headers)).status_code == 204
+    for patch in ({"status": "final"}, {"title": "stale edit"}):
+        response = await client.patch(
+            path, headers=headers, json={**patch, "expected_revision": revision}
+        )
+        assert response.status_code == 409
+    fresh = (await client.get(path + "/review", headers=headers)).json()
+    assert fresh["submission"]["status"] == "draft"
+    assert fresh["submission"]["title"] != "stale edit"
+    assert fresh["revision"] != revision
+    assert len(fresh["files"]) == (1 if change == "attachment" else 0)
+    hand_in = {"expected_revision": fresh["revision"], "status": "final"}
+    changed = await client.patch(path, headers=headers, json={**hand_in, "title": "unreviewed"})
+    assert changed.status_code == 422
+    assert (await client.patch(path, headers=headers, json=hand_in)).json()["status"] == "final"
+
+
 async def test_only_an_active_owner_may_submit(client, member):
     from app.database import SessionLocal
     from app.models.participant import Participant

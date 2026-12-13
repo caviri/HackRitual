@@ -12,7 +12,7 @@ BACKEND := src/backend
 ENV_FILE := $(if $(wildcard .env),--env-file ../../.env,)
 RUN := $(UV) run --locked $(ENV_FILE)
 
-.PHONY: help install install-dev test test-backend test-browser serve migrate health info lint fmt api-docs check-api
+.PHONY: help install install-dev test test-backend test-mcp test-browser serve migrate health info lint fmt api-docs check-api
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*##' $(MAKEFILE_LIST) \
@@ -28,6 +28,9 @@ test: test-backend  ## Run all tests
 
 test-backend:  ## Run the backend test suite via uv
 	cd $(BACKEND) && $(UV) run --locked --extra dev python -m pytest -v
+
+test-mcp:      ## Rehearse the optional agent server over stdio
+	cd $(BACKEND) && $(UV) run --locked --extra dev --extra mcp python -m pytest -q tests/test_agent_mcp.py
 
 test-browser:  ## Test the built frontend with a disposable event (requires Chromium)
 	cd $(BACKEND) && $(UV) run --locked --extra dev python ../../tools/tests/run_journeys.py
@@ -51,7 +54,7 @@ info:          ## Print current configuration (secrets masked)
 	cd $(BACKEND) && $(RUN) hackritual info
 
 lint:          ## Run ruff linter
-	cd $(BACKEND) && $(UV) run --locked --extra dev ruff check app tests
+	cd $(BACKEND) && $(UV) run --locked --extra dev ruff check app tests scripts/hackritual_mcp.py ../../plugins/hackritual/scripts
 
 fmt:           ## Run ruff formatter
 	cd $(BACKEND) && $(UV) run --locked --extra dev ruff format app tests

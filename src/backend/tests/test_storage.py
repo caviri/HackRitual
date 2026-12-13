@@ -75,6 +75,85 @@ async def test_attachments_never_use_the_static_mount(client, owner):
     assert (await client.get(plate.json()["url"])).status_code == 404
 
 
+@pytest.mark.parametrize("depth", [0, 64])
+async def test_deep_evidence_paths_survive_download_and_recovery(tmp_path, monkeypatch, depth):
+    import uuid
+    import zipfile
+
+    from sqlalchemy.orm import Session
+
+    from app.config import settings
+    from app.models.event import Event
+    from app.models.file import File
+    from app.models.participant import Participant
+    from app.models.project import Project
+    from app.models.submission import Submission
+    from app.services.recovery import restore_backup
+    from tests.test_backups import _sign_in, _site
+
+    # Even an ordinary file name can exceed Windows MAX_PATH after the
+    # event, participant and version directories plus the UUID are added.
+    event_id = uuid.uuid4().hex
+    monkeypatch.setattr(settings, "event_id", event_id)
+    root = tmp_path / ("e" * max(1, 99 - len(str(tmp_path))))
+    filename = "submitted file.txt" if not depth else "evidence-" * 16 + ".txt"
+    copy = tmp_path / "snapshot.zip"
+    async with _site(root, monkeypatch, fresh=True) as (client, engine):
+        if depth:
+            monkeypatch.setattr(
+                settings, "private_upload_dir", str(root / ("x" * depth) / "private")
+            )
+        await _sign_in(client)
+        with Session(engine) as db:
+            db.get(Event, event_id).state = "OPEN"
+            participant = Participant(event_id=event_id, type="human", display_name="Ada")
+            db.add(participant)
+            db.flush()
+            project = Project(
+                event_id=event_id,
+                proposed_by_participant_id=participant.id,
+                title="Project",
+                description="Evidence",
+                status="approved",
+            )
+            db.add(project)
+            db.flush()
+            submission = Submission(
+                event_id=event_id,
+                participant_id=participant.id,
+                project_id=project.id,
+                version=1,
+                status="draft",
+            )
+            db.add(submission)
+            db.commit()
+            prefix = f"{event_id}/{participant.id}/{submission.id}/"
+            url = f"/api/submissions/{submission.id}/files"
+        result = await client.post(url, files=_file(filename, b"record", "text/plain"))
+        assert result.status_code == 201, result.text
+        fid = result.json()["id"]
+        with Session(engine) as db:
+            relative = db.get(File, fid).path
+        assert relative.startswith(prefix) and relative.endswith("_" + filename)
+        assert "\\" not in relative
+        assert len(str(Path(settings.private_upload_dir) / relative)) > 260
+        download = f"{url}/{fid}"
+        assert (await client.get(download)).content == b"record"
+        snapshot = await client.post("/api/admin/backups")
+        assert snapshot.status_code == 201, snapshot.text
+        copy.write_bytes((await client.get(snapshot.json()["download_url"])).content)
+        with zipfile.ZipFile(copy) as archive:
+            assert archive.read(f"private/{relative}") == b"record"
+        assert (await client.delete(download)).status_code == 204
+
+    target = (root / ("y" * depth) if depth else root) / "restored"
+    assert restore_backup(copy, target) == event_id
+    async with _site(target, monkeypatch) as (client, _):
+        await _sign_in(client)
+        assert (await client.get(download)).content == b"record"
+        assert (await client.delete(download)).status_code == 204
+
+
 async def test_plate_rechecks_membership_after_processing(client, owner, monkeypatch):
     from app.config import settings
     from app.database import SessionLocal

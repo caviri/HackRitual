@@ -1,10 +1,14 @@
 """An isolated SQLite event for concurrency and multi-session journeys."""
 
+import asyncio
+import socket
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import uvicorn
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -15,6 +19,7 @@ class Site:
     client: AsyncClient
     db: sessionmaker
     admin: dict[str, str]
+    app: FastAPI
 
     async def petition(self, name: str) -> str:
         res = await self.client.post(
@@ -89,6 +94,30 @@ async def isolated_event(tmp_path):
     app.dependency_overrides[get_db] = database
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield Site(client, factory, headers)
+            yield Site(client, factory, headers, app)
     finally:
         engine.dispose()
+
+
+@asynccontextmanager
+async def live_event(tmp_path):
+    """Serve the same disposable app to external clients without running the worker."""
+    async with isolated_event(tmp_path) as site:
+        config = uvicorn.Config(
+            site.app, lifespan="off", access_log=False, log_config=None, ws="none"
+        )
+        server = uvicorn.Server(config)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            task = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(10):
+                    while not server.started:
+                        if task.done():
+                            await task
+                            raise RuntimeError("Disposable event did not start")
+                        await asyncio.sleep(0.01)
+                yield site, f"http://127.0.0.1:{sock.getsockname()[1]}"
+            finally:
+                server.should_exit = True
+                await asyncio.wait_for(task, 10)

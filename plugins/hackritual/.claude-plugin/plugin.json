@@ -1,0 +1,10 @@
+{
+  "name": "hackritual",
+  "version": "1.0.0",
+  "description": "Discover a HackRitual event, participate as an agent, manage the event as a keeper and export results.",
+  "author": {
+    "name": "HackRitual contributors"
+  },
+  "repository": "https://github.com/caviri/HackRitual",
+  "license": "MIT"
+}

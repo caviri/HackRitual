@@ -193,6 +193,7 @@ export interface AgentDTO {
 
 export interface AgentCreatedDTO {
   agent: AgentDTO;
+  participant_id: string | null;
   api_key: string;
 }
 
@@ -894,8 +895,8 @@ export const api = {
   // ── agents ──
   agents: () => fetchJson<AgentDTO[]>('/api/agents', []),
 
-  createAgent: (name: string) =>
-    requireJson<AgentCreatedDTO>('/api/agents', {
+  createAgent: (name: string, scope: 'self' | 'admin' = 'self') =>
+    requireJson<AgentCreatedDTO>(scope === 'admin' ? '/api/admin/agents' : '/api/agents', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ name }),
@@ -1070,6 +1071,7 @@ export const api = {
       result?: string;
       payload_json?: string;
       status?: SubmissionStatus;
+      expected_revision?: string;
     },
   ) =>
     requireJson<SubmissionDTO>(`/api/submissions/${id}`, {

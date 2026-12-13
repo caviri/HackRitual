@@ -29,6 +29,7 @@ from app.models.repository import RepoCommit, Repository
 from app.models.score import Score
 from app.models.submission import Submission
 from app.models.track import Track
+from app.services.awards import public_awards
 from app.services.event import load_config
 from app.services.leaderboard import build_leaderboard
 from app.services.publication import (
@@ -229,9 +230,7 @@ def build_showcase(db: Session) -> dict[str, Any]:
             "teams": sum(1 for p in participants if p["type"] == "team"),
             "projects": len(projects),
             "approved": sum(1 for p in projects if p["status"] == "approved"),
-            "final_submissions": sum(
-                len(p["submissions"]) for p in projects
-            ),
+            "final_submissions": sum(len(p["submissions"]) for p in projects),
             "linked_repos": sum(len(rs) for rs in repos_by_project.values()),
             "portraits": sum(1 for p in participants if p.get("portrait")),
         },
@@ -239,6 +238,11 @@ def build_showcase(db: Session) -> dict[str, Any]:
         "phases": phases,
         "pages": pages,
         "winners": winners,
+        "awards": [
+            category.model_dump()
+            for category in public_awards(db).categories
+            if category.state == "published"
+        ],
         "projects": projects,
         "participants": participants,
     }

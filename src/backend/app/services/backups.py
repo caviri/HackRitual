@@ -20,7 +20,13 @@ from pathlib import Path
 
 from app.config import settings
 from app.services.recovery import DB_ENTRY, MANIFEST_LIMIT, SCHEMA, BackupError, check_database
-from app.utils.files import InsufficientStorage, require_space, storage_lock, storage_path
+from app.utils.files import (
+    InsufficientStorage,
+    require_space,
+    storage_lock,
+    storage_path,
+    storage_root,
+)
 
 logger = logging.getLogger(__name__)
 _snapshot_lock = threading.Lock()
@@ -95,9 +101,9 @@ def snapshot_sqlite(destination: Path) -> None:
 def asset_paths() -> Iterator[tuple[str, Path]]:
     """Keep the event's files, never the containing volume or its key material."""
     roots = {
-        "uploads": Path(settings.upload_dir),
-        "private": Path(settings.private_upload_dir),
-        "scoring": Path(settings.db_path).resolve().parent / "scoring",
+        "uploads": storage_root(settings.upload_dir),
+        "private": storage_root(settings.private_upload_dir),
+        "scoring": storage_root(Path(settings.db_path).resolve().parent / "scoring"),
     }
     for area, root in roots.items():
         for path in root.rglob("*"):

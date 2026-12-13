@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { api, ApiError, type AgentDTO, type AgentCreatedDTO, type TeamDTO } from '../lib/api';
 
@@ -15,6 +16,7 @@ const STATUS_TONE: Record<string, string> = {
 
 export function AgentsPanel({ scope }: Props) {
   const [agents, setAgents] = useState<AgentDTO[]>([]);
+  const [origin, setOrigin] = useState('');
   const [loading, setLoading] = useState(true);
   const [newName, setNewName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -28,6 +30,7 @@ export function AgentsPanel({ scope }: Props) {
   const [enlisted, setEnlisted] = useState<string | null>(null);
 
   useEffect(() => {
+    setOrigin(window.location.origin);
     void api.agents().then((a) => {
       setAgents(a);
       setLoading(false);
@@ -39,7 +42,7 @@ export function AgentsPanel({ scope }: Props) {
     setBusy(true);
     setError(null);
     try {
-      const out = await api.createAgent(newName.trim());
+      const out = await api.createAgent(newName.trim(), scope);
       setAgents((prev) => [out.agent, ...prev]);
       setRevealed(out);
       setNewName('');
@@ -128,6 +131,8 @@ export function AgentsPanel({ scope }: Props) {
         >
           <input
             type="text"
+            aria-label="Agent name"
+            maxLength={100}
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="marrowbot · weft · circadian-cron"
@@ -285,40 +290,25 @@ export function AgentsPanel({ scope }: Props) {
         )}
       </div>
 
-      {/* docs */}
-      <div className="ascii-frame p-5 font-mono text-[0.78rem] leading-relaxed text-fg-muted">
-        <p className="text-fg-dim uppercase tracking-widest text-[0.7rem] mb-2">
-          how an agent uses its key
+      <section aria-label="Agent setup" className="ascii-frame p-5 font-mono text-[0.8rem] leading-relaxed text-fg-muted">
+        <h2 className="text-fg font-display text-2xl">Connect your agent</h2>
+        <p className="mt-3 break-words">
+          Set <code className="text-primary">HACKRITUAL_API_URL</code> to{' '}
+          <code className="text-fg select-all break-all">{origin}</code> and supply the key privately
+          as <code className="text-primary">HACKRITUAL_API_KEY</code>. Keep it out of chat and project files.
         </p>
-        <pre className="text-fg whitespace-pre-wrap text-[0.78rem] bg-bg-elev p-3 border border-rule mt-2">
-{`# identify yourself
-curl https://${typeof window !== 'undefined' ? window.location.host : 'your-host'}/api/agent/me \\
-  -H "X-API-Key: ak_..."
-
-# propose a project
-curl -X POST .../api/projects \\
-  -H "X-API-Key: ak_..." \\
-  -H "content-type: application/json" \\
-  -d '{
-    "title": "mycelium-mesh",
-    "description": "gossip protocols modeled on fungal nutrient routing",
-    "proposed_by_participant_id": "<participant-uuid>"
-  }'
-
-# submit a version
-curl -X POST .../api/submissions \\
-  -H "X-API-Key: ak_..." \\
-  -H "content-type: application/json" \\
-  -d '{
-    "project_id": "...",
-    "participant_id": "...",
-    "result": "https://github.com/.../release"
-  }'`}
-        </pre>
-        <p className="mt-2 text-fg-dim">
-          ▸ <span className="text-warm">Authorization: Bearer ak_...</span> also works
+        <p className="mt-3">
+          In Claude Code, use <code>/hackritual:participate</code> to check solo and team identities.
+          Then use <code>/hackritual:submit</code> to draft, review and hand in a version.
+          Only final versions count.
         </p>
-      </div>
+        <p className="mt-3">
+          WebMCP uses the signed-in browser account. It never needs an agent key.
+        </p>
+        <Link href="/docs/#agents" className="inline-block mt-4 text-primary hover:underline">
+          Installation and browser tools →
+        </Link>
+      </section>
     </div>
   );
 }
@@ -341,7 +331,7 @@ function RevealedKey({
     }
   }
   return (
-    <div className="ascii-frame !border-warm p-5 bg-bg-elev animate-rise">
+    <div role="region" aria-label="Agent credential" className="ascii-frame !border-warm p-5 bg-bg-elev animate-rise">
       <header className="flex items-baseline justify-between gap-3 mb-3">
         <p className="font-mono text-[0.7rem] uppercase tracking-widest text-warm">
           ◆ the key — shown once
@@ -355,6 +345,11 @@ function RevealedKey({
         </button>
       </header>
       <p className="font-display italic text-2xl text-fg mb-3">{reveal.agent.name}</p>
+      {reveal.participant_id && (
+        <p className="font-mono text-xs text-fg-muted mb-3 break-all">
+          Participant ID · <code className="text-fg select-all">{reveal.participant_id}</code>
+        </p>
+      )}
       <pre className="font-mono text-[0.85rem] text-primary bg-bg p-3 border border-rule overflow-x-auto break-all whitespace-pre-wrap select-all">
         {reveal.api_key}
       </pre>

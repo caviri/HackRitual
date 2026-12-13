@@ -29,6 +29,8 @@ src/frontend/ Next.js 14 (static export), pnpm, Tailwind, Playwright
 docs/         architecture, data-model, event-lifecycle, api, deployment, writing-style
 tools/image/docker/    Dockerfile, entrypoint and Compose services
 tools/tests/           isolated browser test runner
+.claude-plugin/        Claude Code marketplace
+plugins/hackritual/    installable skills and standalone Python client
 TODO.md                readiness checklist and follow-up work
 ```
 
@@ -97,11 +99,22 @@ corepack pnpm build                  # production static export
 corepack pnpm exec playwright install chromium
 cd ../..
 make test-browser                    # disposable event and isolated test credentials
+make test-mcp                        # optional agent bridge over stdio
 make check-api                       # OpenAPI and Markdown drift
 make api-docs                        # regenerate both from the FastAPI app
 ```
 
 Use **pnpm** (pinned via `packageManager`), not npm or yarn. Node 20+.
+
+## Integrations
+
+Keep each Claude Code skill under `plugins/hackritual/skills/<name>/SKILL.md`.
+Its standalone client ships with the plugin and must work outside a checkout.
+Run `claude plugin validate --strict .` and
+`claude plugin validate --strict ./plugins/hackritual` after manifest changes.
+The [agent guide](docs/agent-guide.md) covers the separate browser session,
+keeper and API-key paths. Recheck both browser authorization and server
+permissions when adding a WebMCP action.
 
 ## Backend key files
 

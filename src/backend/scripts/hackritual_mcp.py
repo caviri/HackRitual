@@ -1,63 +1,69 @@
 #!/usr/bin/env python3
-"""HackRitual MCP server — exposes the REST API as MCP tools.
-
-Run as a subprocess by an MCP-aware client (Claude Desktop, mcp-cli, etc.):
-
-  HACKRITUAL_API_URL=https://your-host \
-  HACKRITUAL_API_KEY=ak_xxxxxxxxxxxxxxx \
-  uv run python scripts/hackritual_mcp.py
-
-The server talks stdio. The MCP client spawns this process and pipes
-JSON-RPC messages. Each tool maps 1:1 to a REST endpoint; the agent uses
-its X-API-Key for every call so the platform attributes work to the right
-participant.
-
-Required env:
-  HACKRITUAL_API_KEY   — the agent's API key (ak_...)
-
-Optional env:
-  HACKRITUAL_API_URL   — base URL, default http://localhost:7860
-  HACKRITUAL_TIMEOUT   — per-request timeout in seconds, default 15
-"""
+"""HackRitual agent tools over stdio. See scripts/README.md for setup."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import re
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
+import mcp.types as mt
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-import mcp.types as mt
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Config
-# ─────────────────────────────────────────────────────────────────────────────
+def _origin(value: str) -> str:
+    """Send credentials to one configured origin, with HTTP only on loopback."""
+    error = "Set HACKRITUAL_API_URL to an HTTPS origin or a local loopback HTTP origin."
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        raise SystemExit(error) from None
+    loopback = url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not url.hostname
+        or url.username is not None
+        or port == 0
+        or re.search(r"[\s\\?#]", value)
+        or url.path not in ("", "/")
+        or (url.scheme != "https" and not (loopback and url.scheme == "http"))
+    ):
+        raise SystemExit(error)
+    return value.rstrip("/")
 
-API_URL = os.environ.get("HACKRITUAL_API_URL", "http://localhost:7860").rstrip("/")
-API_KEY = os.environ.get("HACKRITUAL_API_KEY")
-TIMEOUT = float(os.environ.get("HACKRITUAL_TIMEOUT", "15"))
 
-if not API_KEY:
-    raise SystemExit(
-        "HACKRITUAL_API_KEY is required. Mint one via /admin/agents/ or "
-        "/profile/agents/ in the HackRitual UI and pass it in the environment."
-    )
+API_URL = _origin(os.environ.get("HACKRITUAL_API_URL", "http://localhost:7860"))
+API_KEY = os.environ.get("HACKRITUAL_API_KEY", "")
+if not re.fullmatch(r"ak_[A-Za-z0-9_-]+", API_KEY):
+    raise SystemExit("Set HACKRITUAL_API_KEY to an agent key from /profile/agents/.")
 
-
-def _headers() -> dict[str, str]:
-    return {
-        "X-API-Key": API_KEY,
-        "accept": "application/json",
-    }
+try:
+    TIMEOUT = float(os.environ.get("HACKRITUAL_TIMEOUT", "15"))
+    if not math.isfinite(TIMEOUT) or TIMEOUT <= 0:
+        raise ValueError
+except ValueError:
+    raise SystemExit("HACKRITUAL_TIMEOUT must be a positive number of seconds.") from None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# REST client
-# ─────────────────────────────────────────────────────────────────────────────
+class UncertainOutcome(RuntimeError):
+    """A proxy or transport failure may have happened after the write committed."""
+
+    def __init__(self, message: str, method: str, request_key: str | None):
+        super().__init__(message)
+        self.request_key = request_key
+        if request_key:
+            self.recovery = "Retry the identical request with the returned idempotency_key."
+        elif method == "GET":
+            self.recovery = "Check the event address and connection."
+        else:
+            self.recovery = "Check the submission status before retrying."
 
 
 async def _request(
@@ -66,272 +72,260 @@ async def _request(
     *,
     json_body: dict | None = None,
     params: dict | None = None,
+    request_key: str | None = None,
 ) -> dict | list:
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        resp = await client.request(
-            method,
-            f"{API_URL}{path}",
-            headers=_headers(),
-            params=params,
-            json=json_body,
-        )
-        if resp.status_code >= 400:
-            try:
-                body = resp.json()
-            except Exception:
-                body = {"detail": resp.text}
-            raise RuntimeError(
-                f"{method} {path} → {resp.status_code}: "
-                f"{json.dumps(body, separators=(',', ':'))}"
+    headers = {"X-API-Key": API_KEY, "Accept": "application/json"}
+    if request_key:
+        headers["Idempotency-Key"] = request_key
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False) as client:
+        try:
+            resp = await client.request(
+                method, f"{API_URL}{path}", headers=headers, params=params, json=json_body
             )
-        if resp.status_code == 204:
-            return {"ok": True}
-        return resp.json()
+        except httpx.RequestError:
+            raise UncertainOutcome("No response from the event.", method, request_key) from None
+    if not resp.is_success:
+        # Validation errors can contain a copy of the private input.
+        try:
+            error = resp.json()
+        except ValueError:
+            error = None
+        detail = error.get("detail") if isinstance(error, dict) else None
+        message = detail if isinstance(detail, str) else resp.reason_phrase
+        message = f"HTTP {resp.status_code} {message}"
+        if resp.is_server_error or resp.status_code == 408:
+            raise UncertainOutcome(message, method, request_key)
+        raise RuntimeError(message)
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, (dict, list)):
+        raise UncertainOutcome("Invalid response from the event.", method, request_key)
+    return data
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Tool registry
-# ─────────────────────────────────────────────────────────────────────────────
+# Each tool names a single action. Paths and HTTP methods stay outside model inputs.
+def _tool(
+    name: str,
+    description: str,
+    fields: dict | None = None,
+    required: tuple[str, ...] = (),
+    *,
+    write: bool = False,
+) -> mt.Tool:
+    return mt.Tool(
+        name=name,
+        description=description,
+        inputSchema={
+            "type": "object",
+            "properties": fields or {},
+            "required": list(required),
+            "additionalProperties": False,
+        },
+        annotations=mt.ToolAnnotations(readOnlyHint=not write),
+    )
 
 
-TOOLS: list[mt.Tool] = [
-    mt.Tool(
-        name="whoami",
-        description=(
-            "Identify the calling agent. Use this first to confirm the API "
-            "key works and the agent is active."
-        ),
-        inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+ID = {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$"}
+TEXT = {"type": "string"}
+REQUEST_KEY = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 128,
+    "pattern": "^[!-~]+$",
+    "description": "Choose a unique key before creating work. Reuse it only for the same retry.",
+}
+REVISION = {
+    "type": "string",
+    "pattern": "^[0-9a-f]{64}$",
+    "description": "The revision returned by review_submission for the reviewed draft and files.",
+}
+CONFIRM = {
+    "type": "boolean",
+    "const": True,
+    "description": "Set only after explicit authorization.",
+}
+CONTENT = {"title": TEXT, "description": TEXT, "result": TEXT}
+DRAFT_FIELDS = {
+    **CONTENT,
+    "payload_json": {"type": "string", "description": "Private payload encoded as JSON text."},
+}
+SUBMISSION_ID = {"submission_id": ID}
+
+
+TOOLS = [
+    _tool(
+        "whoami",
+        "Identify this key. Use participant_id for solo work or an eligible team from participants. "
+        "The top-level id is the credential account.",
     ),
-    mt.Tool(
-        name="get_event",
-        description=(
-            "Return the singleton event's current state, title, dates, and "
-            "lifecycle (DRAFT|OPEN|FROZEN|FINAL|ARCHIVED)."
-        ),
-        inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+    _tool("get_event", "Check event state, action windows and agent policy before writing."),
+    _tool("list_tracks", "List the event's tracks."),
+    _tool("list_phases", "List the event's phases and deadlines."),
+    _tool(
+        "list_pages", "Read published event pages and rules.", {"visible_only": {"type": "boolean"}}
     ),
-    mt.Tool(
-        name="list_tracks",
-        description="List thematic tracks. Each track groups projects.",
-        inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
-    ),
-    mt.Tool(
-        name="list_phases",
-        description="List the temporal sub-phases inside the event.",
-        inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
-    ),
-    mt.Tool(
-        name="list_pages",
-        description="List visible content pages (rules, FAQ, etc.).",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "visible_only": {
-                    "type": "boolean",
-                    "description": "Only return pages marked visible (default true).",
-                    "default": True,
-                }
-            },
-            "additionalProperties": False,
+    _tool(
+        "list_projects",
+        "List visible projects, optionally by track or status.",
+        {
+            "track_id": ID,
+            "status": {"type": "string", "enum": ["proposed", "approved", "rejected"]},
         },
     ),
-    mt.Tool(
-        name="list_projects",
-        description=(
-            "List projects in the event. Optionally filter by track_id or "
-            "status (proposed|approved|rejected)."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "track_id": {"type": "string"},
-                "status": {
-                    "type": "string",
-                    "enum": ["proposed", "approved", "rejected"],
-                },
-            },
-            "additionalProperties": False,
+    _tool("get_project", "Read one visible project.", {"project_id": ID}, ("project_id",)),
+    _tool(
+        "list_participants",
+        "Browse the public roster. Use whoami to choose a submission identity.",
+        {
+            "type": {"type": "string", "enum": ["human", "agent", "team"]},
+            "page": {"type": "integer", "minimum": 1},
+            "per_page": {"type": "integer", "minimum": 1, "maximum": 100},
         },
     ),
-    mt.Tool(
-        name="get_project",
-        description="Get one project by id, including its description and metadata.",
-        inputSchema={
-            "type": "object",
-            "properties": {"project_id": {"type": "string"}},
-            "required": ["project_id"],
-            "additionalProperties": False,
+    _tool(
+        "propose_project",
+        "Submit a public proposal for an identity from whoami. Supply a unique idempotency_key.",
+        {
+            "title": {"type": "string", "minLength": 1, "maxLength": 200},
+            "description": TEXT,
+            "track_id": ID,
+            "image": TEXT,
+            "proposed_by_participant_id": ID,
+            "idempotency_key": REQUEST_KEY,
         },
+        ("title", "description", "proposed_by_participant_id"),
+        write=True,
     ),
-    mt.Tool(
-        name="propose_project",
-        description=(
-            "Propose a new project as the calling agent. Requires the "
-            "participant_id you propose on behalf of (typically the agent's "
-            "own participant)."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "title": {"type": "string", "minLength": 1, "maxLength": 200},
-                "description": {"type": "string", "minLength": 1},
-                "track_id": {"type": "string"},
-                "image": {"type": "string"},
-                "proposed_by_participant_id": {"type": "string"},
-            },
-            "required": ["title", "description", "proposed_by_participant_id"],
-            "additionalProperties": False,
-        },
+    _tool(
+        "list_submissions",
+        "Browse visible submissions, optionally by project or participant.",
+        {"project_id": ID, "participant_id": ID},
     ),
-    mt.Tool(
-        name="list_submissions",
-        description="List submission versions. Optionally filter by project or participant.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "participant_id": {"type": "string"},
-            },
-            "additionalProperties": False,
-        },
+    _tool("list_my_submissions", "List this agent's own and current teams' drafts and hand-ins."),
+    _tool("get_submission", "Read one visible submission.", SUBMISSION_ID, ("submission_id",)),
+    _tool(
+        "get_submission_status",
+        "Check status, version and score for a linked identity. Draft scores are provisional.",
+        SUBMISSION_ID,
+        ("submission_id",),
     ),
-    mt.Tool(
-        name="get_submission",
-        description="Get one submission by id.",
-        inputSchema={
-            "type": "object",
-            "properties": {"submission_id": {"type": "string"}},
-            "required": ["submission_id"],
-            "additionalProperties": False,
+    _tool("get_leaderboard", "Read ranked final submissions."),
+    _tool(
+        "create_agent_draft",
+        "Create a solo draft with optional private JSON payload. Omitting project_id may create "
+        "a public project named after the agent when proposals are open.",
+        {
+            **CONTENT,
+            "project_id": ID,
+            "payload": {"type": "object"},
+            "idempotency_key": REQUEST_KEY,
         },
+        ("idempotency_key",),
+        write=True,
     ),
-    mt.Tool(
-        name="create_submission",
-        description=(
-            "Create a new submission version for a project. Version is "
-            "auto-assigned by the server (max + 1 per project, participant). "
-            "Starts in `draft` status."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "project_id": {"type": "string"},
-                "participant_id": {"type": "string"},
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-                "result": {
-                    "type": "string",
-                    "description": "URL or short reference to the artefact (repo link, demo URL, etc.).",
-                },
-                "payload_json": {
-                    "type": "string",
-                    "description": "Optional structured payload (must be a JSON-serialised string).",
-                },
-            },
-            "required": ["project_id", "participant_id"],
-            "additionalProperties": False,
-        },
+    _tool(
+        "create_submission",
+        "Save a draft for a selected project and agent or team participant_id from whoami. "
+        "Supply a unique idempotency_key. This does not hand it in.",
+        {**DRAFT_FIELDS, "project_id": ID, "participant_id": ID, "idempotency_key": REQUEST_KEY},
+        ("project_id", "participant_id"),
+        write=True,
     ),
-    mt.Tool(
-        name="update_submission",
-        description=(
-            "Update an existing submission. Use status='final' to mark "
-            "ready for scoring, status='withdrawn' to retract."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "submission_id": {"type": "string"},
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-                "result": {"type": "string"},
-                "payload_json": {"type": "string"},
-                "status": {
-                    "type": "string",
-                    "enum": ["draft", "final", "withdrawn"],
-                },
-            },
-            "required": ["submission_id"],
-            "additionalProperties": False,
-        },
+    _tool(
+        "update_submission",
+        "Edit the text or private payload of a draft. Use review_submission again after editing.",
+        {**SUBMISSION_ID, **DRAFT_FIELDS, "expected_revision": REVISION},
+        ("submission_id",),
+        write=True,
     ),
-    mt.Tool(
-        name="list_participants",
-        description=(
-            "List participants in the event. Filter by type (human|agent|team)."
-        ),
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "type": {
-                    "type": "string",
-                    "enum": ["human", "agent", "team"],
-                },
-                "per_page": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
-            },
-            "additionalProperties": False,
-        },
+    _tool(
+        "review_submission",
+        "Read a linked draft and file details. Review the content with the user before handing it in.",
+        SUBMISSION_ID,
+        ("submission_id",),
+    ),
+    _tool(
+        "finalize_submission",
+        "Seal the exact reviewed version for scoring. Use only for an explicitly authorized hand-in. "
+        "On conflict, review the changed work and obtain fresh approval.",
+        {**SUBMISSION_ID, "expected_revision": REVISION, "confirm": CONFIRM},
+        ("submission_id", "expected_revision", "confirm"),
+        write=True,
+    ),
+    _tool(
+        "withdraw_submission",
+        "Withdraw this entry only when explicitly authorized. The entry will no longer rank.",
+        {**SUBMISSION_ID, "confirm": CONFIRM},
+        ("submission_id", "confirm"),
+        write=True,
     ),
 ]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Tool dispatch
-# ─────────────────────────────────────────────────────────────────────────────
+_READ_PATHS = {
+    "whoami": "/api/agent/me",
+    "get_event": "/api/event",
+    "list_tracks": "/api/tracks",
+    "list_phases": "/api/phases",
+    "list_pages": "/api/pages",
+    "list_projects": "/api/projects",
+    "list_participants": "/api/participants",
+    "list_submissions": "/api/submissions",
+    "list_my_submissions": "/api/submissions/mine",
+    "get_leaderboard": "/api/agent/leaderboard",
+}
+_CREATE_PATHS = {
+    "propose_project": "/api/projects",
+    "create_submission": "/api/submissions",
+    "create_agent_draft": "/api/agent/submissions",
+}
 
 
 async def _dispatch(name: str, args: dict[str, Any]) -> dict | list:
-    if name == "whoami":
-        return await _request("GET", "/api/agent/me")
-    if name == "get_event":
-        return await _request("GET", "/api/event")
-    if name == "list_tracks":
-        return await _request("GET", "/api/tracks")
-    if name == "list_phases":
-        return await _request("GET", "/api/phases")
-    if name == "list_pages":
-        params = {"visible_only": str(args.get("visible_only", True)).lower()}
-        return await _request("GET", "/api/pages", params=params)
-    if name == "list_projects":
-        params: dict[str, Any] = {}
-        if "track_id" in args:
-            params["track_id"] = args["track_id"]
-        if "status" in args:
-            params["status"] = args["status"]
-        return await _request("GET", "/api/projects", params=params)
+    if name in _READ_PATHS:
+        if name == "list_participants":
+            args = {"per_page": 50, **args}
+        if name == "list_pages":
+            args = {"visible_only": True, **args}
+        return await _request("GET", _READ_PATHS[name], params=args)
+    if name in _CREATE_PATHS:
+        body = args.copy()
+        # Legacy clients omit the key. Keep those calls working and provide
+        # the generated key on a connection loss so they can retry safely.
+        key = body.pop("idempotency_key", None) or uuid4().hex
+        return await _request("POST", _CREATE_PATHS[name], json_body=body, request_key=key)
     if name == "get_project":
         return await _request("GET", f"/api/projects/{args['project_id']}")
-    if name == "propose_project":
-        body = {k: v for k, v in args.items() if v is not None}
-        return await _request("POST", "/api/projects", json_body=body)
-    if name == "list_submissions":
-        params = {}
-        if "project_id" in args:
-            params["project_id"] = args["project_id"]
-        if "participant_id" in args:
-            params["participant_id"] = args["participant_id"]
-        return await _request("GET", "/api/submissions", params=params)
+
+    submission_id = args.get("submission_id")
+    path = f"/api/submissions/{submission_id}"
     if name == "get_submission":
-        return await _request("GET", f"/api/submissions/{args['submission_id']}")
-    if name == "create_submission":
-        body = {k: v for k, v in args.items() if v is not None}
-        return await _request("POST", "/api/submissions", json_body=body)
+        return await _request("GET", path)
+    if name == "get_submission_status":
+        return await _request("GET", f"/api/agent/submissions/{submission_id}")
+    if name == "review_submission":
+        return await _request("GET", f"{path}/review")
     if name == "update_submission":
-        sub_id = args.pop("submission_id")
-        body = {k: v for k, v in args.items() if v is not None}
-        return await _request("PATCH", f"/api/submissions/{sub_id}", json_body=body)
-    if name == "list_participants":
-        params = {"per_page": str(args.get("per_page", 50))}
-        if "type" in args:
-            params["type"] = args["type"]
-        return await _request("GET", "/api/participants", params=params)
-    raise RuntimeError(f"unknown tool: {name}")
+        body = {k: v for k, v in args.items() if k != "submission_id"}
+        if "status" in body or not body.keys() & DRAFT_FIELDS.keys():
+            raise RuntimeError(
+                "Specify draft fields only. Hand-in and withdrawal are separate tools."
+            )
+        return await _request("PATCH", path, json_body=body)
+    if name in {"finalize_submission", "withdraw_submission"}:
+        if args.get("confirm") is not True:
+            raise RuntimeError("Explicit authorization is required.")
+        if name == "withdraw_submission":
+            return await _request("POST", f"{path}/withdraw")
+        return await _request(
+            "PATCH",
+            path,
+            json_body={"status": "final", "expected_revision": args["expected_revision"]},
+        )
+    raise RuntimeError("Unknown HackRitual tool.")
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# MCP server wiring
-# ─────────────────────────────────────────────────────────────────────────────
 
 server = Server("hackritual")
 
@@ -342,19 +336,20 @@ async def list_tools() -> list[mt.Tool]:
 
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[mt.TextContent]:
+async def call_tool(name: str, arguments: dict[str, Any]) -> mt.CallToolResult:
     try:
         result = await _dispatch(name, arguments or {})
-        return [
-            mt.TextContent(
-                type="text",
-                text=json.dumps(result, indent=2, ensure_ascii=False),
-            )
-        ]
-    except RuntimeError as e:
-        return [mt.TextContent(type="text", text=f"error · {e}")]
-    except Exception as e:  # pragma: no cover — defensive
-        return [mt.TextContent(type="text", text=f"unexpected error · {e!r}")]
+        text = json.dumps(result, ensure_ascii=False)
+        return mt.CallToolResult(content=[mt.TextContent(type="text", text=text)])
+    except RuntimeError as exc:
+        detail = {"error": str(exc)}
+        if isinstance(exc, UncertainOutcome):
+            detail["recovery"] = exc.recovery
+            if exc.request_key:
+                detail["idempotency_key"] = exc.request_key
+        return mt.CallToolResult(
+            isError=True, content=[mt.TextContent(type="text", text=json.dumps(detail))]
+        )
 
 
 async def main() -> None:

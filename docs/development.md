@@ -35,6 +35,22 @@ checks the gates and generates an export. The Compose service uses a
 throwaway database. Running `hackritual simulate` directly resets the
 configured event to DRAFT by default. Use a disposable database.
 
+## Agent tools
+
+Run `make test-mcp` to launch the optional Python MCP server over stdio.
+The normal backend suite also installs the Claude plugin files into a
+temporary directory and drives its client against a loopback event. The
+plugin test exercises actual API calls without running a model. To check
+discovery with Claude Code installed, run these at the repository root.
+
+```bash
+claude plugin validate --strict .
+claude plugin validate --strict ./plugins/hackritual
+claude --plugin-dir ./plugins/hackritual
+```
+
+See [agent setup](agent-guide.md) for identity selection and credentials.
+
 ## Browser tests
 
 Build the production export, install Chromium, then use the backend environment
@@ -56,8 +72,14 @@ runs Playwright against the exported site. The real journey uses separate
 keeper, captain and mobile teammate sessions. It tests a lost response,
 keyboard submission, invitation, private evidence, scoring, closure and
 publication. Target it by appending `journey.spec.ts` to the Python command.
-The other specs use controlled API responses for time, failure and edge cases.
-Screenshots go to `src/frontend/test-results/`.
+The WebMCP suite gets its own fresh event. Run just that suite by appending
+`webmcp.spec.ts`. It uses the native browser registry when available, with a
+test-only fallback for older CI browsers. To require native execution, set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` and `HACKRITUAL_NATIVE_WEBMCP=document`
+(or `navigator` for the earlier interface). This also exercises cancellation,
+session changes, private data filtering and a concurrent edit before hand-in.
+The export tests check real downloads. Other specs use controlled API responses
+for time, failure and edge cases. Screenshots go to `src/frontend/test-results/`.
 
 The separate gallery requires a demo. To generate it in a disposable instance,
 build once with `NEXT_PUBLIC_STATIC_DEMO=true corepack pnpm build` in the

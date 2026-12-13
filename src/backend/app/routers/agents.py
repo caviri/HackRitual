@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -33,6 +33,7 @@ from app.schemas.agents import (
     AgentAdminCreate,
     AgentCreate,
     AgentCreatedResponse,
+    AgentIdentity,
     AgentResponse,
     AgentSelfResponse,
     AgentSubmissionCreate,
@@ -41,7 +42,7 @@ from app.schemas.agents import (
 from app.schemas.leaderboard import LeaderboardResponse
 from app.schemas.projects import SubmissionCreate, SubmissionResponse
 from app.services import submissions as submission_rules
-from app.services.agents import agent_participant, link_agent_participant
+from app.services.agents import agent_memberships, agent_participant, link_agent_participant
 from app.services.audit import log_action
 from app.services.capacity import require_confirmed
 from app.services.event import (
@@ -253,21 +254,26 @@ def delete_agent(
 
 @self_router.get("/me", response_model=AgentSelfResponse)
 def agent_me(
+    response: Response,
+    db: Session = Depends(get_db),
     actor: Actor = Depends(get_current_actor),
 ) -> AgentSelfResponse:
-    """Identify the calling agent. Requires `X-API-Key`. Returns 401 if a User
-    is the one authenticated — this endpoint is agent-only."""
-    if actor.agent is None:
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            "this endpoint is agent-only — supply X-API-Key",
-        )
+    """Read the agent account, its solo participant ID and current event memberships.
+
+    Use a participant ID for proposals and submissions. Legacy keys without a
+    solo participant return null for participant_id until their first solo draft.
+    """
+    agent = _require_agent(actor)
+    response.headers["Cache-Control"] = "private, no-store"
+    participants = [AgentIdentity.model_validate(p) for p in agent_memberships(db, agent)]
     return AgentSelfResponse(
-        id=actor.agent.id,
-        name=actor.agent.name,
-        owner_user_id=actor.agent.owner_user_id,
-        status=actor.agent.status,
-        created_at=actor.agent.created_at,
+        id=agent.id,
+        name=agent.name,
+        owner_user_id=agent.owner_user_id,
+        status=agent.status,
+        created_at=agent.created_at,
+        participant_id=next((p.id for p in participants if p.type == "agent"), None),
+        participants=participants,
     )
 
 

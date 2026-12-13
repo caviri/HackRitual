@@ -29,12 +29,29 @@ def is_public_image(path: str) -> bool:
     return _PUBLIC_IMAGE.fullmatch(path.replace("\\", "/")) is not None
 
 
+def storage_root(root: str | Path) -> Path:
+    """Use an absolute, long-path-capable root for Windows file I/O and walks.
+
+    Apply the extended prefix only to the resolved local root. Database
+    references and ZIP member names remain portable relative paths.
+    """
+    base = Path(root).resolve()
+    if os.name != "nt":
+        return base
+    name = str(base)
+    if name.startswith("\\\\?\\"):
+        return base
+    if name.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + name[2:])
+    return Path("\\\\?\\" + name)
+
+
 def storage_path(root: str | Path, relative: str) -> Path:
     """Confine portable database and archive paths to their own tree."""
     parts = relative.replace("\\", "/").split("/")
     if any(part in ("", ".", "..") or ":" in part or "\0" in part for part in parts):
         raise ValueError("invalid storage path")
-    base = Path(root).resolve()
+    base = storage_root(root)
     target = base.joinpath(*parts)
     if target.resolve() != target:
         raise ValueError("symlinks are not allowed in storage paths")
@@ -150,8 +167,8 @@ def migrate_private_uploads() -> None:
     """
     from app.config import settings
 
-    public = Path(settings.upload_dir)
-    private = Path(settings.private_upload_dir)
+    public = storage_root(settings.upload_dir)
+    private = storage_root(settings.private_upload_dir)
     private.mkdir(mode=0o700, parents=True, exist_ok=True)
     for source in public.rglob("*"):
         if source.is_symlink() or not source.is_file():

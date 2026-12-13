@@ -105,6 +105,18 @@ deployment.
   presets for pages, theme, copy, contact information and feature choices.
   Preserve local edits on reapplication. [Preset guide](docs/configuration.md#draft-event-presets)
 
+## Agent participation and exports
+
+- [x] Install [four Claude Code skills](plugins/hackritual/skills) from the
+  marketplace, operate a synthetic event and submit under a team identity.
+  [Plugin tests](src/backend/tests/test_claude_plugin.py)
+- [x] Check [WebMCP](src/frontend/tests/webmcp.spec.ts) in both browser
+  interfaces and [stdio MCP](src/backend/tests/test_agent_mcp.py) over a real
+  subprocess. Reject stale reviews after edits or evidence changes.
+- [x] Preview and download audience-specific exports. Check that a public
+  archive opens offline and excludes private evidence.
+  [Export checks](src/frontend/tests/exports.spec.ts)
+
 ## Review baseline
 
 Checked the application at `83d3e89` on 2026-12-13 with temporary SQLite

@@ -97,14 +97,16 @@ def run() -> int:
                     time.sleep(0.15)
             else:
                 raise SystemExit("The temporary event did not start within 40 seconds.")
+            # WebMCP and the human journey both need to start in DRAFT.
             # The full theme gallery has a separate demo-only target.
             specs = sys.argv[1:] or sorted(
                 p.name
                 for p in (FRONTEND / "tests").glob("*.spec.ts")
-                if p.name != "screenshots.spec.ts"
+                if p.name not in {"screenshots.spec.ts", "webmcp.spec.ts"}
             )
+            output = [] if sys.argv[1:] else ["--output=test-results/site"]
             return subprocess.run(
-                [corepack, "pnpm", "exec", "playwright", "test", "--workers=1", *specs],
+                [corepack, "pnpm", "exec", "playwright", "test", "--workers=1", *output, *specs],
                 cwd=FRONTEND,
                 env=env,
             ).returncode
@@ -115,4 +117,9 @@ def run() -> int:
 
 
 if __name__ == "__main__":
+    if not sys.argv[1:]:
+        subprocess.run(
+            [sys.executable, __file__, "webmcp.spec.ts", "--output=test-results/webmcp"],
+            check=True,
+        )
     raise SystemExit(run())

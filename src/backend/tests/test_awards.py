@@ -221,6 +221,27 @@ async def test_duplicate_vote_race_and_frozen_tie_publication(awards):
         assert db.query(AuditLog).filter_by(action="award.vote").count() == 2
 
 
+async def test_showcase_discloses_only_published_winners(awards):
+    client, headers, _ = awards
+    category = await _open(client, headers, JURY)
+    assert (await _vote(client, headers, category, "jury", "b")).status_code == 201
+    path = f"{ADMIN}/{category}"
+    assert (await client.post(path + "/close", headers=headers["keeper"])).status_code == 200
+    closed = await client.get("/api/export/showcase.json")
+    assert closed.json()["awards"] == []
+    assert JURY["title"] not in (await client.get("/api/export/showcase.html")).text
+    assert (await client.post(path + "/publish", headers=headers["keeper"])).status_code == 200
+    exported = await client.get("/api/export/showcase.json")
+    [award] = exported.json()["awards"]
+    assert award["title"] == JURY["title"]
+    assert [w["title"] for w in award["winners"]] == ["Project beta"]
+    saved = await client.get("/api/export/showcase.html?dl=1")
+    html = saved.text.split("<script")[0]
+    assert JURY["title"] in html
+    for private in ("@private.test", "judge_ids", "voter_id", "vote_count"):
+        assert private not in saved.text and private not in exported.text
+
+
 async def test_published_winner_observes_current_consent_and_eligibility(awards):
     from app.models.participant import Participant
     from app.models.participant_member import ParticipantMember

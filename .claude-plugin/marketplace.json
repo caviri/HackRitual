@@ -1,0 +1,16 @@
+{
+  "name": "hackritual-tools",
+  "owner": {
+    "name": "HackRitual contributors"
+  },
+  "metadata": {
+    "description": "Claude Code tools for HackRitual participants and event keepers."
+  },
+  "plugins": [
+    {
+      "name": "hackritual",
+      "source": "./plugins/hackritual",
+      "description": "Participate in a HackRitual event, submit work, manage the event and export its results."
+    }
+  ]
+}

@@ -159,11 +159,44 @@ POST /api/admin/event/state  {"state": "FINAL", "reason": "Results final"}
 
 ## 7. Export and archive
 
-- `GET /api/admin/export/preview` — counts + estimated size.
-- `POST /api/admin/export {"redaction_mode": "public"}` — generate the bundle;
-  `GET /api/admin/export/{id}/download` to fetch the ZIP.
-- (Optional) `POST /api/admin/export/{id}/push-github` — publish to a repo / Pages
-  (set `GITHUB_EXPORT_REPO` + `GITHUB_TOKEN`); `GET .../push-status` to track it.
+Open **Event exports** in the admin console (`/admin/#exports`). Choose the
+copy that fits its audience.
+
+- **Showcase.** Preview the public page, save a single offline HTML file,
+  or save JSON. The showcase follows current publication choices and only
+  includes jury and audience awards after publication.
+- **Public ZIP.** Select **Preview public ZIP** to check record counts and
+  the approximate size before compression. Choose **Create public ZIP**,
+  then download it, unzip and open `index.html`. The other files contain
+  structured JSON. Only selected action names and times are shared if you
+  include the activity log.
+- **Private ZIP.** Use this for internal analysis. It can contain contact
+  details, drafts and file metadata. The optional log adds account IDs and
+  raw audit details. Protect the downloaded ZIP and restrict access.
+- **Private final record.** In FINAL and ARCHIVED this separate option
+  contains SQLite, uploaded files, scoring modules, the audit log and
+  showcase files. For an offline restore, use [recovery snapshots](backup.md).
+
+Changing the audience or log choice clears the preview and download link.
+Changing the audience also switches the activity log off.
+Creating a ZIP reads the current event again. Download it before the server
+restarts. Stored copies remain under `exports/` beside the database until
+the keeper removes them under the event's retention policy.
+
+### Export API
+
+Use `GET /api/export/showcase.html?dl=1` or `GET /api/export/showcase.json`
+for the public files. A keeper can request
+`GET /api/admin/export/preview?redaction_mode=public&include_audit=false`.
+Send the same options to `POST /api/admin/export` and follow the returned
+`download_url` with the keeper session. The console starts with the log off.
+API clients should set `include_audit` explicitly because it defaults to true.
+
+Only an explicit `POST /api/admin/export/{id}/push-github` queues publication
+of a public export. Configure `GITHUB_EXPORT_REPO` and `GITHUB_TOKEN` first
+and check `GET /api/admin/export/{id}/push-status` for completion.
+
+Archive the event separately when ready.
 
 ```
 POST /api/admin/event/state  {"state": "ARCHIVED", "reason": "Sealed"}

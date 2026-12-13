@@ -42,6 +42,8 @@ from app.services.publication import (
     public_participants,
     public_scorer,
 )
+from app.services.showcase import build_showcase
+from app.services.showcase_html import render_showcase_html
 
 SCHEMA_VERSION = "1.0.0"
 
@@ -401,19 +403,13 @@ def _collect(db: Session, redaction: RedactionConfig) -> dict[str, object]:
 
 
 def _counts(sections: dict[str, object]) -> dict:
-    return {
-        "participants": len(sections["participants"]),  # type: ignore[arg-type]
-        "teams": len(sections["teams"]),                # type: ignore[arg-type]
-        "agents": len(sections["agents"]),              # type: ignore[arg-type]
-        "submissions": len(sections["submissions"]),    # type: ignore[arg-type]
-        "scores": len(sections["scores"]),              # type: ignore[arg-type]
-    }
+    return {name: len(rows) for name, rows in sections.items() if isinstance(rows, list)}
 
 
 def bundle_files(db: Session, redaction: RedactionConfig) -> dict[str, bytes]:
     """The export as a {filename: bytes} map — deterministic (sorted) JSON.
 
-    Shared by the ZIP builder and the GitHub push so both ship identical content.
+    Shared by the ZIP builder and the GitHub push. Each adds its own HTML.
     """
     event = db.get(Event, settings.event_id) or db.query(Event).first()
     if event is None:
@@ -432,9 +428,21 @@ def bundle_files(db: Session, redaction: RedactionConfig) -> dict[str, bytes]:
     return files
 
 
+def _archive_files(db: Session, redaction: RedactionConfig) -> dict[str, bytes]:
+    """Only a shareable archive gets a ready-to-open, offline front page."""
+    files = bundle_files(db, redaction)
+    if redaction.mode == "public":
+        showcase = build_showcase(db)
+        # Keep the changing timestamp in manifest.json alone so an unchanged
+        # event produces byte-identical files on repeat exports.
+        showcase.pop("exported_at")
+        files["index.html"] = render_showcase_html(showcase).encode("utf-8")
+    return files
+
+
 def build_bundle(db: Session, redaction: RedactionConfig) -> bytes:
     """Generate the export ZIP and return its bytes."""
-    files = bundle_files(db, redaction)
+    files = _archive_files(db, redaction)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
@@ -444,13 +452,9 @@ def build_bundle(db: Session, redaction: RedactionConfig) -> bytes:
 
 def preview(db: Session, redaction: RedactionConfig | None = None) -> dict:
     """Counts and an estimated (pre-compression) size, without building the zip."""
-    redaction = redaction or RedactionConfig()
-    sections = _collect(db, redaction)
-    raw = sum(
-        len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        for payload in sections.values()
-    )
+    files = _archive_files(db, redaction or RedactionConfig())
+    raw = sum(len(data) for data in files.values())
     return {
-        "counts": _counts(sections),
+        "counts": json.loads(files["manifest.json"])["counts"],
         "estimated_size_mb": round(raw / (1024 * 1024), 4),
     }

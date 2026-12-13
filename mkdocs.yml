@@ -33,7 +33,7 @@ nav:
   - Guides:
       - Admin: admin-guide.md
       - Backup and recovery: backup.md
-      - Agents / bots: agent-guide.md
+      - Claude Code, WebMCP and the agent API: agent-guide.md
       - Demo mode: demo-mode.md
       - Configuration: configuration.md
       - Deployment: deployment.md

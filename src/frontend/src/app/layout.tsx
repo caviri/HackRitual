@@ -6,6 +6,7 @@ import { Footer } from '../components/footer';
 import { StageSwitcher } from '../components/stage-switcher';
 import { SvgFilters } from '../components/svg-filters';
 import { CommandPalette } from '../components/command-palette';
+import { BrowserTools } from '../components/browser-tools';
 import { EventProvider } from '../lib/use-stage';
 import { PresetProvider } from '../lib/use-preset';
 
@@ -50,6 +51,7 @@ export default function RootLayout({
             <main className="flex-1">{children}</main>
             <Footer />
             <CommandPalette />
+            <BrowserTools />
           </PresetProvider>
         </EventProvider>
       </body>

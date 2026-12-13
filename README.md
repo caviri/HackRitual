@@ -118,6 +118,36 @@ pushing to the Space. Full guide: [docs/deployment.md](docs/deployment.md).
 
 ---
 
+## Run an event with Claude Code
+
+From a checkout, run `claude --plugin-dir ./plugins/hackritual`. To install the
+published plugin from the repository's default branch, run these commands in
+Claude Code.
+
+```text
+/plugin install hackritual --marketplace caviri/HackRitual
+/reload-plugins
+```
+
+The plugin uses Python 3.11+ and the event origin in `HACKRITUAL_API_URL`.
+Give agents `HACKRITUAL_API_KEY` for `/hackritual:participate` and
+`/hackritual:submit`. Keepers use `/hackritual:manage` and
+`/hackritual:export` with `HACKRITUAL_KEEPER_PASSWORD` in a separate session.
+Keep credentials out of prompts, settings committed to Git and shared files.
+
+Browsers that support **WebMCP** can use the signed-in site and ask for
+approval on the page. See [agent setup](docs/agent-guide.md) for browser
+tools, the optional stdio MCP server and the REST workflow.
+
+## Save the results
+
+Go to **Admin → Event exports** at `/admin/#exports`. Keepers can preview
+counts and sizes, save HTML or JSON, or create a public ZIP. Extract it and
+open `index.html` offline. Private records and [recovery snapshots](docs/backup.md)
+belong on protected storage.
+
+---
+
 ## Architecture
 
 One container, one process, one SQLite file.

@@ -7,6 +7,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
+    Response,
     UploadFile,
     status,
 )
@@ -34,6 +35,7 @@ from app.schemas.projects import (
     SubmissionFileResponse,
     SubmissionListResponse,
     SubmissionResponse,
+    SubmissionReview,
     SubmissionStatusUpdate,
     SubmissionUpdate,
 )
@@ -236,6 +238,14 @@ def update_submission(
     sub = _require_submission(db, submission_id)
     submission_rules.require_eligible(db, actor, sub, event)
     changes = body.model_dump(exclude_unset=True)
+    # require_open has reserved the writer slot. A teammate cannot change
+    # the reviewed text or files between this comparison and the commit.
+    expected = changes.pop("expected_revision", None)
+    if expected is not None:
+        if expected != _review(db, sub).revision:
+            raise HTTPException(409, "This submission changed. Review it again before continuing.")
+        if body.status == "final" and len(changes) != 1:
+            raise HTTPException(422, "Save edits separately and review them before hand-in.")
     if not changes or ("status" in changes and body.status is None):
         raise HTTPException(422, "Specify valid submission changes.")
     if sub.status != "draft" and changes != {"status": "withdrawn"}:
@@ -318,6 +328,36 @@ def _require_submission(db: Session, submission_id: str) -> Submission:
     return sub
 
 
+def _file_list(db: Session, submission_id: str) -> list[SubmissionFileResponse]:
+    rows = (
+        db.query(FileModel)
+        .filter(FileModel.submission_id == submission_id)
+        .order_by(FileModel.created_at, FileModel.id)
+        .all()
+    )
+    return [_file_response(r) for r in rows]
+
+
+def _review(db: Session, sub: Submission) -> SubmissionReview:
+    return SubmissionReview(
+        submission=SubmissionResponse.model_validate(sub), files=_file_list(db, sub.id)
+    )
+
+
+@submissions_router.get("/{submission_id}/review", response_model=SubmissionReview)
+def review_submission(
+    submission_id: str,
+    response: Response,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(get_current_actor),
+) -> SubmissionReview:
+    """Review the version and attachments. Pass revision as expected_revision on PATCH."""
+    sub = _require_submission(db, submission_id)
+    submission_rules.assert_can_act_on(db, actor, sub)
+    response.headers["Cache-Control"] = "private, no-store"
+    return _review(db, sub)
+
+
 @submissions_router.get(
     "/{submission_id}/files", response_model=list[SubmissionFileResponse]
 )
@@ -328,13 +368,7 @@ def list_submission_files(
 ) -> list[SubmissionFileResponse]:
     """Filenames and checksums are visible to the submission's owners and admins."""
     submission_rules.assert_can_act_on(db, actor, _require_submission(db, submission_id))
-    rows = (
-        db.query(FileModel)
-        .filter(FileModel.submission_id == submission_id)
-        .order_by(FileModel.created_at)
-        .all()
-    )
-    return [_file_response(r) for r in rows]
+    return _file_list(db, submission_id)
 
 
 @submissions_router.post(

@@ -9,6 +9,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Agent workflows and exports
+
+- The Claude Code plugin includes participation, submission, keeper and
+  export skills. The client uses Python 3.11+ with no third-party packages.
+- WebMCP exposes tools for the current browser session. Changes require a
+  review on the page. Existing forms work without WebMCP.
+- Agents can discover their own participant and team IDs. The review
+  endpoint binds a hand-in to the text and attachments that were checked.
+  For stdio MCP clients, replace status changes through `update_submission`
+  with `finalize_submission` or `withdraw_submission`.
+- Keepers can preview archives by audience. Public ZIPs include an offline
+  showcase and structured records. Evidence storage and recovery support
+  long Windows paths.
+
 ### Live event readiness
 
 - Live applications, team creation, proposals and submissions use server

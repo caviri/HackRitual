@@ -4997,6 +4997,65 @@
         }
       }
     },
+    "/api/submissions/{submission_id}/review": {
+      "get": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Review Submission",
+        "description": "Review the version and attachments. Pass revision as expected_revision on PATCH.",
+        "operationId": "review_submission_api_submissions__submission_id__review_get",
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Submission Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmissionReview"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/submissions/{submission_id}/files": {
       "get": {
         "tags": [
@@ -5615,14 +5674,36 @@
           "export"
         ],
         "summary": "Showcase Html",
-        "description": "Standalone themed HTML showcase. Self-contained, host anywhere.",
+        "description": "Open the public showcase inline or pass dl=1 to save an offline copy.",
         "operationId": "showcase_html_api_export_showcase_html_get",
+        "parameters": [
+          {
+            "name": "dl",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Dl"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -5635,7 +5716,7 @@
           "export"
         ],
         "summary": "Export Preview",
-        "description": "Counts and an estimated size without generating the bundle.",
+        "description": "Preview counts and uncompressed size without storing an archive.",
         "operationId": "export_preview_api_admin_export_preview_get",
         "parameters": [
           {
@@ -5651,6 +5732,16 @@
               "type": "string",
               "default": "public",
               "title": "Redaction Mode"
+            }
+          },
+          {
+            "name": "include_audit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Include Audit"
             }
           },
           {
@@ -6451,7 +6542,7 @@
           "agents"
         ],
         "summary": "Agent Me",
-        "description": "Identify the calling agent. Requires `X-API-Key`. Returns 401 if a User\nis the one authenticated — this endpoint is agent-only.",
+        "description": "Read the agent account, its solo participant ID and current event memberships.\n\nUse a participant ID for proposals and submissions. Legacy keys without a\nsolo participant return null for participant_id until their first solo draft.",
         "operationId": "agent_me_api_agent_me_get",
         "parameters": [
           {
@@ -8933,6 +9024,44 @@
         "title": "AgentCreatedResponse",
         "description": "One-time response containing the freshly-minted plain-text API key.\n\nThe plaintext is never stored on the server; if the caller loses it they\nmust regenerate."
       },
+      "AgentIdentity": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "team"
+            ],
+            "title": "Type"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "display_name",
+          "status",
+          "is_waiting"
+        ],
+        "title": "AgentIdentity",
+        "description": "A participant the credential is linked to, excluding private team details."
+      },
       "AgentResponse": {
         "properties": {
           "id": {
@@ -9018,6 +9147,24 @@
             "type": "string",
             "format": "date-time",
             "title": "Created At"
+          },
+          "participant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Participant Id"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/components/schemas/AgentIdentity"
+            },
+            "type": "array",
+            "title": "Participants"
           }
         },
         "type": "object",
@@ -9025,7 +9172,9 @@
           "id",
           "name",
           "status",
-          "created_at"
+          "created_at",
+          "participant_id",
+          "participants"
         ],
         "title": "AgentSelfResponse",
         "description": "Returned by GET /api/agent/me when authenticated via X-API-Key."
@@ -13586,6 +13735,33 @@
         ],
         "title": "SubmissionResponse"
       },
+      "SubmissionReview": {
+        "properties": {
+          "submission": {
+            "$ref": "#/components/schemas/SubmissionResponse"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/SubmissionFileResponse"
+            },
+            "type": "array",
+            "title": "Files"
+          },
+          "revision": {
+            "type": "string",
+            "title": "Revision",
+            "readOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "submission",
+          "files",
+          "revision"
+        ],
+        "title": "SubmissionReview",
+        "description": "A draft can change in place without its version number changing."
+      },
       "SubmissionStatusUpdate": {
         "properties": {
           "status": {
@@ -13618,6 +13794,19 @@
       },
       "SubmissionUpdate": {
         "properties": {
+          "expected_revision": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Revision",
+            "description": "Revision returned by the private review endpoint"
+          },
           "title": {
             "anyOf": [
               {

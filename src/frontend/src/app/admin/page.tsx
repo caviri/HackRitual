@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { PageHeader } from '../../components/page-header';
 import { BackupPanel } from '../../components/backup-panel';
+import { ExportPanel } from '../../components/export-panel';
 import { DitheredImage } from '../../components/dithered-image';
 import {
   IMAGE_EFFECTS,
@@ -357,6 +358,7 @@ export default function AdminPage() {
               <li><Link href="/admin/tracks/" className="text-fg-muted hover:text-primary">▸ tracks</Link></li>
               <li><Link href="/admin/phases/" className="text-fg-muted hover:text-primary">▸ phases</Link></li>
               <li><Link href="/admin/pages/" className="text-fg-muted hover:text-primary">▸ content pages</Link></li>
+              {!STATIC_DEMO && event && <li><a href="#exports" className="text-accent hover:underline">▸ event exports</a></li>}
             </ul>
           </nav>
 
@@ -437,47 +439,8 @@ export default function AdminPage() {
           </div>
 
           {!STATIC_DEMO && <BackupPanel />}
-
-          <div className="ascii-frame p-5">
-            <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-3">
-              showcase · public-safe
-            </p>
-            <p className="font-mono text-[0.7rem] text-fg-dim leading-relaxed mb-3">
-              the digest. no emails, no IPs, no admin metadata. drop on a static
-              site as a reminder.
-            </p>
-            <a
-              href="/api/export/showcase.html"
-              target="_blank"
-              rel="noopener"
-              className="btn w-full justify-center mb-2 !text-[0.72rem]"
-            >
-              ◆ preview / download showcase.html
-            </a>
-            <a
-              href="/api/export/showcase.json"
-              className="btn btn-ghost w-full justify-center !text-[0.72rem]"
-            >
-              ▰ download showcase.json
-            </a>
-          </div>
-
-          {(stateLive === 'FINAL' || stateLive === 'ARCHIVED') && <div className="ascii-frame p-5">
-            <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-3">
-              private final export
-            </p>
-            <p className="font-mono text-[0.7rem] text-fg-dim leading-relaxed mb-3">
-              SQLite snapshot · all uploads · audit log · showcase files · manifest
-              with sha256s. one zip, available in FINAL/ARCHIVED.
-            </p>
-            <a
-              href="/api/export.zip"
-              className="btn btn-ghost w-full justify-center !text-[0.72rem]"
-            >
-              ⎘ download bundle.zip
-            </a>
-          </div>}
         </aside>
+        {!STATIC_DEMO && event && <ExportPanel key={event.id} event={event} />}
       </section>
     </>
   );

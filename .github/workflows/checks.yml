@@ -33,6 +33,7 @@ jobs:
           make lint
           make check-api
           make test-backend
+          make test-mcp
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
