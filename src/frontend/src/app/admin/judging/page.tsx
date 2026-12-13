@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { useEvent } from '../../../lib/use-stage';
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../../components/page-header';
 import {
@@ -86,6 +87,7 @@ export default function JudgingPage() {
       />
 
       <section className="mx-auto w-full max-w-5xl px-6 py-10 space-y-6">
+        <Link className="btn" href="/admin/awards/">Manage jury and audience awards</Link>
         {status && <ScoringSummary status={status} />}
         {error && (
           <p className="ascii-frame !border-danger px-3 py-2 font-mono text-[0.78rem] text-danger">
@@ -187,6 +189,8 @@ function ScoringSummary({ status }: { status: ScoringStatusDTO }) {
 }
 
 function JudgingRow({ row, onChanged }: { row: FinalRow; onChanged: () => void }) {
+  const { event } = useEvent();
+  const scoring = event?.state === 'OPEN' || event?.state === 'FROZEN';
   const { submission: s, project, participant, scores } = row;
   const [breakdown, setBreakdown] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState('');
@@ -197,6 +201,7 @@ function JudgingRow({ row, onChanged }: { row: FinalRow; onChanged: () => void }
   const has = scores.length > 0;
 
   async function score() {
+    if (!scoring || busy) return;
     setBusy(true);
     setErr(null);
     try {
@@ -221,6 +226,7 @@ function JudgingRow({ row, onChanged }: { row: FinalRow; onChanged: () => void }
   }
 
   async function unscore(id: string) {
+    if (!scoring || busy) return;
     if (!confirm('Discard this score? An audit row is kept.')) return;
     setBusy(true);
     try {
@@ -311,18 +317,20 @@ function JudgingRow({ row, onChanged }: { row: FinalRow; onChanged: () => void }
                   </span>
                 )}
                 <span className="flex-1" />
-                <button
+                {scoring && <button
                   type="button"
                   disabled={busy}
                   onClick={() => unscore(sc.id)}
                   className="text-fg-muted hover:text-danger transition-colors"
                 >
                   ✕ discard
-                </button>
+                </button>}
               </div>
             </div>
           ))}
         </div>
+      ) : !scoring ? (
+        <p className="p-5 text-fg-muted">Scoring is closed.</p>
       ) : (
         <div className="p-5 space-y-4">
           <div className="grid sm:grid-cols-4 gap-3">

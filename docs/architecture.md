@@ -23,8 +23,8 @@ HackRitual runs as a **single Docker container** exposing one HTTP endpoint that
 │  │  ┌───────▼────────┐   ┌───────────────────────┐ │    │
 │  │  │  Routers       │   │  Background tasks     │ │    │
 │  │  │  /api/health   │   │  (email, scoring)     │ │    │
-│  │  │  /api/auth     │   │  (MVP-2: task queue)  │ │    │
-│  │  │  /api/events   │   └───────────────────────┘ │    │
+│  │  │  /api/auth     │   │  SQLite task queue    │ │    │
+│  │  │  /api/event    │   └───────────────────────┘ │    │
 │  │  │  /api/...      │                              │    │
 │  │  └───────┬────────┘                              │    │
 │  │          │                                       │    │
@@ -37,133 +37,73 @@ HackRitual runs as a **single Docker container** exposing one HTTP endpoint that
 │  ┌──────────▼──────────────────────────────────────┐    │
 │  │  /data  (persistent volume or ephemeral tmpfs)   │    │
 │  │    app.db         ← SQLite WAL                   │    │
-│  │    uploads/       ← uploaded files               │    │
+│  │    uploads/       ← public images                │    │
+│  │    private/       ← evidence and originals       │    │
+│  │    scoring/       ← scoring modules              │    │
+│  │    backups/       ← private recovery archives    │    │
 │  └─────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## Request Flow
+## Request flow
 
-### Human participant — login + submission
+1. A participant applies with `POST /api/applications`. After approval, they
+   sign in at `POST /api/auth/login` with the access key shown upon issuance.
+   The server returns a session cookie. An [agent](agent-guide.md) uses its
+   own API key.
+2. A participant or team creates a draft at `POST /api/submissions`. Agents
+   use `POST /api/agent/submissions`. A shared write transaction checks the
+   event window, identity, project and submission cap before allocating a
+   version and saving the request receipt. Clients can retry a lost response
+   by reusing the same `Idempotency-Key` and request body.
+3. Editors add evidence at `POST /api/submissions/{id}/files`. They seal the
+   version with `PATCH /api/submissions/{id}` and `{"status":"final"}`.
+   The server discards draft scores and runs automatic scoring on the sealed
+   content when enabled. Keepers can also queue rescoring.
+4. `GET /api/leaderboard` ranks one eligible final entry per participant
+   using the event's best or latest rule. The public site and public export
+   use the same selection. Only server scores count. Pending scoring jobs
+   block the transition to FINAL.
 
-```
-Browser
-  │
-  ├─ GET  /            → Next.js static SPA (HTML/JS/CSS)
-  │
-  ├─ POST /api/applications        → petition filed (admin approves by hand)
-  ├─ POST /api/auth/login          → access password → JWT cookie issued
-  │
-  ├─ POST /api/submissions         → submission created
-  │                                  → scoring task queued
-  └─ GET  /api/leaderboard         → official scores returned
-```
+See the [event lifecycle](event-lifecycle.md) and [API reference](api-reference.md)
+for the available actions and request formats.
 
-### Agent (bot) — API key submission
+## Code and build
 
-```
-Agent
-  │
-  ├─ POST /api/submissions   (Authorization: Bearer <api_key>)
-  │        → validated, submission created, task queued
-  └─ GET  /api/submissions/{id}/status
-```
+| Path | Responsibility |
+| --- | --- |
+| `src/backend/app/main.py` | FastAPI lifespan, middleware, route registration and static mounts |
+| `src/backend/app/routers/` | HTTP authentication, authorization and responses |
+| `src/backend/app/services/` | Event rules, submissions, scoring, ranking, publication, workers and backups |
+| `src/backend/app/database.py` | SQLite connections, session handling and demo database selection |
+| `src/backend/alembic/` | Migrations run before the server accepts requests |
+| `src/frontend/` | Participant and keeper pages built with Next.js |
+| `tools/image/docker/` | Container builds, entrypoint and Compose services |
 
----
+The build uses Node 20 and pnpm with the frozen lockfile to export the
+frontend. The production stage installs Python 3.11 requirements with uv,
+copies the backend into `/app/backend` and the static export into `/app/static`.
+The entrypoint upgrades the schema and starts one non-root Uvicorn process
+on port 7860. Keep a single worker per event database.
 
-## Backend Directory Structure
+SQLite uses write-ahead logging, foreign keys and a five-second busy timeout.
+The optional background worker runs inside the application. With demo stages
+enabled, request middleware can select a separate stage database. Background
+work uses the primary database.
 
-```
-backend/
-├── app/
-│   ├── main.py           ← FastAPI factory, lifespan, CORS, static mount
-│   ├── config.py         ← Pydantic Settings (all env vars, fail-fast)
-│   ├── database.py       ← SQLite engine + session factory (Step 02)
-│   ├── models/           ← SQLAlchemy ORM models (Step 02)
-│   ├── routers/          ← Route modules (one per domain)
-│   │   ├── health.py     ← GET /api/health  ✓ (Step 01)
-│   │   ├── auth.py       ← login, logout    (Step 03)
-│   │   ├── users.py      ← user management  (Step 04)
-│   │   ├── participants.py                  (Step 05)
-│   │   ├── events.py     ← lifecycle        (Step 06)
-│   │   ├── submissions.py                   (Step 07)
-│   │   ├── scores.py                        (Step 08)
-│   │   └── admin.py                         (Step 09)
-│   ├── services/         ← Business logic (no HTTP concerns)
-│   ├── schemas/          ← Pydantic request/response models
-│   ├── middleware/       ← Auth, rate-limit middleware
-│   └── utils/
-│       ├── logging.py    ← JSON structured logging  ✓ (Step 01)
-│       └── hashing.py    ← bcrypt, token utils       (Step 03)
-├── alembic/              ← DB migrations (wired to DB_PATH)
-├── tests/                ← pytest suite
-├── requirements.txt
-└── requirements-dev.txt
-```
+## Persistence and publication
 
----
+Mount durable storage at `/data` for live events. The health endpoint reports
+whether the app detects persistent storage. A restart on ephemeral storage
+can lose the database and every file on that volume.
 
-## Multi-Stage Docker Build
+Only processed public images are served from `/uploads/`. Originals and
+submission evidence require an authorized request. Public archives omit
+private evidence and use publication preferences for names and portraits.
 
-```
-┌─────────────────────────┐
-│  Stage 1: frontend-build │
-│  node:20-alpine          │
-│                          │
-│  npm ci                  │
-│  npm run build           │  ← Next.js static export → /out
-└────────────┬────────────┘
-             │ COPY --from=frontend-build /app/frontend/out ./static/
-┌────────────▼────────────┐
-│  Stage 2: production     │
-│  python:3.11-slim        │
-│                          │
-│  pip install -r req.txt  │
-│  COPY backend/           │
-│  COPY static/            │
-│  EXPOSE 7860             │
-│  CMD entrypoint.sh       │
-└─────────────────────────┘
-```
-
----
-
-## Persistence Model
-
-```
-  Persistent storage?
-          │
-    ┌─────┴─────┐
-   YES          NO
-    │            │
-  /data        /data
-  mounted      on ephemeral tmpfs
-  (HF Spaces   ├── health reports persistent_storage: false
-   volume or   ├── startup WARNING logged
-   bind mount) └── export before shutdown!
-    │
-  app.db       ← SQLite WAL, busy_timeout=5000ms
-  uploads/     ← files stored by path, not in DB
-```
-
----
-
-## Security Boundaries
-
-```
-      UNTRUSTED                    TRUSTED
-  ┌──────────────┐           ┌──────────────────┐
-  │   Browser    │           │  FastAPI backend  │
-  │              │           │                  │
-  │  Client WASM │  HTTP(S)  │  Server scoring  │
-  │  (preview    ├──────────►│  (authoritative) │
-  │   only)      │           │                  │
-  │              │           │  SQLite DB       │
-  └──────────────┘           │  File storage    │
-                             └──────────────────┘
-  Client score = UX preview only.
-  Official score = server-side only.
-  Leaderboard reads only from DB scores table.
-```
+A [recovery snapshot](backup.md) includes SQLite, both file trees and the
+scoring modules. Keep a protected copy off the event volume together with
+a record of the deployment settings. Store the access-key secret separately.
+A public export cannot restore a running event.

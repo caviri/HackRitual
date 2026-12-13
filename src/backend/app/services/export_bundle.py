@@ -6,19 +6,17 @@ storage or publishing. Distinct from `export.py` (a full SQLite backup): this
 bundle is curated, redacted, and deterministic — sorted by id so the same input
 yields the same bytes (only the timestamp differs).
 
-Privacy is governed by `RedactionConfig`. In `public` mode emails are reduced to
-a stable, irreversible hash (`sha256(email + event_id)[:16]`) and audit actors
-are likewise anonymised. Secrets never enter the bundle — we read only the
-curated models below, never config, API-key hashes, sessions, login codes, or
-the task queue.
+Public exports use the site's publication rules. Only private exports include
+contact addresses, raw audit metadata, unpublished work or file metadata.
+Credentials, sessions and the task queue are excluded in every mode.
 """
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -36,6 +34,16 @@ from app.models.submission import Submission
 from app.models.user import User
 from app.scoring import DefaultScorer
 from app.services.event import load_config
+from app.services.publication import (
+    PUBLIC_ACTIONS,
+    PublicProfiles,
+    public_breakdown,
+    public_finals,
+    public_participants,
+    public_scorer,
+)
+from app.services.showcase import build_showcase
+from app.services.showcase_html import render_showcase_html
 
 SCHEMA_VERSION = "1.0.0"
 
@@ -48,14 +56,9 @@ class RedactionConfig:
     include_audit: bool = True
     include_assets: bool = False
 
-    @property
-    def hash_emails(self) -> bool:
-        return self.mode == "public"
-
-
-def email_hash(email: str, event_id: str) -> str:
-    """Stable within an event, irreversible. `sha256(email + event_id)[:16]`."""
-    return hashlib.sha256(f"{email}{event_id}".encode()).hexdigest()[:16]
+    def __post_init__(self) -> None:
+        if self.mode not in {"public", "private", "full"}:
+            raise ValueError("unknown export mode")
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -82,7 +85,7 @@ def _participant_email(db: Session, participant_id: str) -> str | None:
 # --------------------------------------------------------------------------- #
 # Per-entity exporters (each returns a list sorted by id for determinism)
 # --------------------------------------------------------------------------- #
-def export_participants(db: Session, redaction: RedactionConfig) -> list[dict]:
+def _private_participants(db: Session) -> list[dict]:
     rows = (
         db.query(Participant)
         .filter(Participant.event_id == settings.event_id)
@@ -101,10 +104,7 @@ def export_participants(db: Session, redaction: RedactionConfig) -> list[dict]:
             "created_at": _iso(p.created_at),
         }
         if email:
-            if redaction.hash_emails:
-                record["email_hash"] = email_hash(email, settings.event_id)
-            else:
-                record["email"] = email
+            record["email"] = email
         out.append(record)
     return out
 
@@ -239,13 +239,11 @@ def export_scores(db: Session) -> list[dict]:
     return out
 
 
-def export_audit_log(db: Session, redaction: RedactionConfig) -> list[dict]:
+def _private_audit_log(db: Session) -> list[dict]:
     rows = db.query(AuditLog).order_by(AuditLog.id).all()
     out: list[dict] = []
     for r in rows:
         actor = r.actor_user_id
-        if actor and redaction.hash_emails:
-            actor = email_hash(actor, settings.event_id)
         metadata = None
         if r.metadata_json:
             try:
@@ -266,41 +264,73 @@ def export_audit_log(db: Session, redaction: RedactionConfig) -> list[dict]:
     return out
 
 
-def export_statistics(db: Session) -> dict:
-    participants = (
-        db.query(Participant)
-        .filter(Participant.event_id == settings.event_id)
-        .all()
-    )
-    by_type: dict[str, int] = {}
-    for p in participants:
-        by_type[p.type] = by_type.get(p.type, 0) + 1
-
-    submissions = (
-        db.query(Submission)
-        .filter(Submission.event_id == settings.event_id)
-        .all()
-    )
-    by_status: dict[str, int] = {}
-    for s in submissions:
-        by_status[s.status] = by_status.get(s.status, 0) + 1
-
-    scored = (
-        db.query(Score)
-        .join(Submission, Submission.id == Score.submission_id)
-        .filter(Submission.event_id == settings.event_id, Score.status == "scored")
-        .all()
-    )
-    values = [s.score_value for s in scored]
+def _statistics(participants: list[dict], submissions: list[dict], scores: list[dict]) -> dict:
+    values = [s["score_value"] for s in scores if s["status"] == "scored"]
     return {
         "participants_total": len(participants),
-        "participants_by_type": by_type,
+        "participants_by_type": dict(Counter(p["type"] for p in participants)),
         "submissions_total": len(submissions),
-        "submissions_by_status": by_status,
-        "scores_total": len(scored),
+        "submissions_by_status": dict(Counter(s["status"] for s in submissions)),
+        "scores_total": len(values),
         "average_score": round(sum(values) / len(values), 2) if values else None,
         "highest_score": max(values) if values else None,
     }
+
+
+def _public_sections(db: Session, *, include_audit: bool) -> dict[str, object]:
+    """Build from public fields only. Never load private payloads into output."""
+    profiles = PublicProfiles(db)
+    participants = [
+        profiles.participant(p).model_dump(
+            include={"id", "type", "display_name", "affiliation", "status"}
+        )
+        for p in public_participants(db).order_by(Participant.id)
+    ]
+    finals = public_finals(db).order_by(Submission.id).all()
+    submissions = [
+        {
+            "id": s.id,
+            "participant_id": s.participant_id,
+            "project_id": s.project_id,
+            "version": s.version,
+            "title": s.title,
+            "description": s.description,
+            "result": s.result,
+            "status": s.status,
+            "created_at": _iso(s.created_at),
+        }
+        for s in finals
+    ]
+    owners = {s.id: s.participant_id for s in finals}
+    scores = [
+        {
+            "id": s.id,
+            "submission_id": s.submission_id,
+            "participant_id": owners[s.submission_id],
+            "score_value": s.score_value,
+            "breakdown": public_breakdown(s),
+            "status": s.status,
+            "scorer_version": public_scorer(s.scorer_version),
+            "scored_at": _iso(s.scored_at),
+        }
+        for s in db.query(Score).filter(Score.submission_id.in_(owners.keys())).order_by(Score.id)
+    ]
+    sections = {
+        "participants": participants,
+        "teams": [p for p in participants if p["type"] == "team"],
+        "agents": [p for p in participants if p["type"] == "agent"],
+        "submissions": submissions,
+        "scores": scores,
+        "statistics": _statistics(participants, submissions, scores),
+    }
+    if include_audit:
+        sections["audit_log"] = [
+            {"action": entry.action, "created_at": _iso(entry.created_at)}
+            for entry in db.query(AuditLog)
+            .filter(AuditLog.action.in_(PUBLIC_ACTIONS))
+            .order_by(AuditLog.id)
+        ]
+    return sections
 
 
 def _scoring_block(db: Session) -> dict:
@@ -339,7 +369,7 @@ def generate_manifest(
         },
         "scoring": _scoring_block(db),
         "privacy": {
-            "emails_exported": not redaction.hash_emails,
+            "emails_exported": redaction.mode != "public",
             "participant_ids_stable": True,
             "redaction_mode": redaction.mode,
         },
@@ -352,7 +382,9 @@ def generate_manifest(
 # --------------------------------------------------------------------------- #
 def _collect(db: Session, redaction: RedactionConfig) -> dict[str, object]:
     """Build every JSON section (no zipping) — shared by preview and build."""
-    participants = export_participants(db, redaction)
+    if redaction.mode == "public":
+        return _public_sections(db, include_audit=redaction.include_audit)
+    participants = _private_participants(db)
     teams = export_teams(db)
     agents = export_agents(db)
     submissions = export_submissions(db)
@@ -363,27 +395,21 @@ def _collect(db: Session, redaction: RedactionConfig) -> dict[str, object]:
         "agents": agents,
         "submissions": submissions,
         "scores": scores,
-        "statistics": export_statistics(db),
+        "statistics": _statistics(participants, submissions, scores),
     }
     if redaction.include_audit:
-        sections["audit_log"] = export_audit_log(db, redaction)
+        sections["audit_log"] = _private_audit_log(db)
     return sections
 
 
 def _counts(sections: dict[str, object]) -> dict:
-    return {
-        "participants": len(sections["participants"]),  # type: ignore[arg-type]
-        "teams": len(sections["teams"]),                # type: ignore[arg-type]
-        "agents": len(sections["agents"]),              # type: ignore[arg-type]
-        "submissions": len(sections["submissions"]),    # type: ignore[arg-type]
-        "scores": len(sections["scores"]),              # type: ignore[arg-type]
-    }
+    return {name: len(rows) for name, rows in sections.items() if isinstance(rows, list)}
 
 
 def bundle_files(db: Session, redaction: RedactionConfig) -> dict[str, bytes]:
     """The export as a {filename: bytes} map — deterministic (sorted) JSON.
 
-    Shared by the ZIP builder and the GitHub push so both ship identical content.
+    Shared by the ZIP builder and the GitHub push. Each adds its own HTML.
     """
     event = db.get(Event, settings.event_id) or db.query(Event).first()
     if event is None:
@@ -402,9 +428,21 @@ def bundle_files(db: Session, redaction: RedactionConfig) -> dict[str, bytes]:
     return files
 
 
+def _archive_files(db: Session, redaction: RedactionConfig) -> dict[str, bytes]:
+    """Only a shareable archive gets a ready-to-open, offline front page."""
+    files = bundle_files(db, redaction)
+    if redaction.mode == "public":
+        showcase = build_showcase(db)
+        # Keep the changing timestamp in manifest.json alone so an unchanged
+        # event produces byte-identical files on repeat exports.
+        showcase.pop("exported_at")
+        files["index.html"] = render_showcase_html(showcase).encode("utf-8")
+    return files
+
+
 def build_bundle(db: Session, redaction: RedactionConfig) -> bytes:
     """Generate the export ZIP and return its bytes."""
-    files = bundle_files(db, redaction)
+    files = _archive_files(db, redaction)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
@@ -414,13 +452,9 @@ def build_bundle(db: Session, redaction: RedactionConfig) -> bytes:
 
 def preview(db: Session, redaction: RedactionConfig | None = None) -> dict:
     """Counts and an estimated (pre-compression) size, without building the zip."""
-    redaction = redaction or RedactionConfig()
-    sections = _collect(db, redaction)
-    raw = sum(
-        len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        for payload in sections.values()
-    )
+    files = _archive_files(db, redaction or RedactionConfig())
+    raw = sum(len(data) for data in files.values())
     return {
-        "counts": _counts(sections),
+        "counts": json.loads(files["manifest.json"])["counts"],
         "estimated_size_mb": round(raw / (1024 * 1024), 4),
     }

@@ -1,8 +1,7 @@
 """Standalone HTML showcase — single file you can host anywhere.
 
 All theme tokens inlined. JSON digest embedded as `<script type="application/json">`
-so the page is also machine-readable if someone wants to fork it. Fonts come
-from Google Fonts via CDN — if hosted offline they degrade to system serif/mono.
+so the page is also machine-readable. Local font stacks keep it usable offline.
 """
 
 from __future__ import annotations
@@ -526,6 +525,23 @@ def render_showcase_html(data: dict[str, Any]) -> str:
   <div class="projects-grid">{cards}</div>
 </section>"""
 
+    awards_html = ""
+    if data.get("awards"):
+        awards = []
+        for award in data["awards"]:
+            names = " · ".join(
+                f"{_esc(winner['title'])} ({_esc(winner['participant'])})"
+                for winner in award["winners"]
+            )
+            awards.append(
+                f'<div class="kv"><h3>{_esc(award["title"])}</h3>'
+                f'<div class="descr">{names or "No published winner"}</div></div>'
+            )
+        awards_html = f"""<section>
+  <h2 class="section-title">Awards</h2>
+  {"".join(awards)}
+</section>"""
+
     # All projects (excluding winners to avoid repetition)
     winner_ids = {p["id"] for p in winners}
     other_projects = [p for p in projects if p["id"] not in winner_ids]
@@ -605,8 +621,14 @@ def render_showcase_html(data: dict[str, Any]) -> str:
   {items}
 </section>"""
 
-    # Embed the full JSON digest so the page is self-describing.
-    embedded_json = json.dumps(data, ensure_ascii=False)
+    # In a script element the HTML parser recognizes a closing tag even in
+    # application/json. Keep the text round-trippable through JSON.parse.
+    embedded_json = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
+    exported = (
+        f"exported {_esc(data['exported_at'])}"
+        if data.get("exported_at")
+        else '<a href="manifest.json">Export details</a>'
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -614,10 +636,7 @@ def render_showcase_html(data: dict[str, Any]) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{_esc(event.get("title", "HackRitual"))} · showcase</title>
-  <meta name="description" content="HackRitual showcase — {_esc(event.get("title", "an event"))}, exported {_esc(data.get("exported_at"))}">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+  <meta name="description" content="HackRitual showcase — {_esc(event.get("title", "an event"))}">
   <style>{_THEME_CSS}</style>
 </head>
 <body>
@@ -634,13 +653,14 @@ def render_showcase_html(data: dict[str, Any]) -> str:
     <div class="stats">{stats_html}</div>
 
     {winners_html}
+    {awards_html}
     {projects_html}
     {participants_html}
     {tracks_html}
     {phases_html}
 
     <footer class="outro">
-      <p>exported {_esc(data.get("exported_at"))}</p>
+      <p>{exported}</p>
       <p>HackRitual · single container · one ritual</p>
     </footer>
   </div>

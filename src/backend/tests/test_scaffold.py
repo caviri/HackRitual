@@ -7,14 +7,25 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def ticket_board(tmp_path, monkeypatch):
+    from app.routers import scaffold
+
+    board = tmp_path / "kanban"
+    (board / "done").mkdir(parents=True)
+    (board / "done" / "001-setup.md").write_text(
+        '---\nid: "001"\ntitle: Project setup\n---\nFirst run.\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(scaffold, "_KANBAN", board)
+
+
 @pytest.mark.asyncio
 async def test_list_tickets_returns_list(client):
     r = await client.get("/api/scaffold/tickets")
     assert r.status_code == 200
     data = r.json()
     assert isinstance(data, list)
-    # kanban/ exists in repo — should have tickets
-    assert len(data) > 0
+    assert len(data) == 1
 
 
 @pytest.mark.asyncio
@@ -40,7 +51,6 @@ async def test_ticket_columns_are_valid(client):
 
 @pytest.mark.asyncio
 async def test_get_ticket_by_id(client):
-    # Ticket 001 (project setup) should always be in done
     r = await client.get("/api/scaffold/tickets/001")
     assert r.status_code == 200
     data = r.json()
@@ -126,5 +136,13 @@ async def test_status_event_state(client):
     r = await client.get("/api/scaffold/status")
     assert r.status_code == 200
     data = r.json()
-    # Should return a state string (DRAFT by default in test env)
-    assert isinstance(data.get("event_state"), str)
+    assert data["event_state"] == (await client.get("/api/event")).json()["state"]
+    assert data["event_id"] == (await client.get("/api/event")).json()["id"]
+
+
+async def test_optional_board_and_doc_allowlist(client, tmp_path, monkeypatch):
+    from app.routers import scaffold
+
+    monkeypatch.setattr(scaffold, "_KANBAN", tmp_path / "missing")
+    assert (await client.get("/api/scaffold/tickets")).json() == []
+    assert (await client.get("/api/scaffold/docs/AGENTS.md")).status_code == 404

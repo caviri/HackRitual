@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 # ─── Track ────────────────────────────────────────────────────────────────────
 
@@ -48,6 +48,13 @@ class PhaseUpdate(BaseModel):
 
 
 class PhaseResponse(BaseModel):
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def with_timezone(cls, value: datetime | None) -> datetime | None:
+        from app.services.event import utc
+
+        return utc(value) if value else None
+
     id: str
     event_id: str
     name: str
@@ -81,6 +88,7 @@ class PageUpdate(BaseModel):
 
 class PageResponse(BaseModel):
     id: str
+    slug: str
     event_id: str
     title: str
     content: str

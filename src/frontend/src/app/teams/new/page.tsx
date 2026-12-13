@@ -3,53 +3,20 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { PageHeader } from '../../../components/page-header';
-import { api, ApiError } from '../../../lib/api';
+import { api } from '../../../lib/api';
+import { ActionNotice, FormError, useCreate } from '../../../components/event-form';
 
-/**
- * Team formation form.
- *
- * In HackRitual the canonical identity is `participants` with type='team'.
- * Backend endpoint to mint one is /api/participants — for the proposal
- * phase this form just collects intent and routes to the projects flow.
- */
 export default function NewTeamPage() {
   const [name, setName] = useState('');
   const [blurb, setBlurb] = useState('');
-  const [done, setDone] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [inviteCode, setInviteCode] = useState<string | null>(null);
+  const { busy, disabled, error, receipt, retry, submit } = useCreate(
+    'teams', api.createTeam, name.trim() ? {
+      display_name: name.trim(),
+      affiliation: blurb.trim() || undefined,
+    } : null,
+  );
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!name.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const team = await api.createTeam({
-        display_name: name.trim(),
-        affiliation: blurb.trim() || undefined,
-      });
-      setInviteCode(team.invite_code);
-      setDone(true);
-    } catch (err) {
-      const transparentFailure =
-        !(err instanceof ApiError) || err.status === 404 || err.status === 0;
-      if (transparentFailure) {
-        // No backend — demo mode forms the team in spirit only.
-        setInviteCode(null);
-        setDone(true);
-      } else if (err instanceof ApiError && err.status === 401) {
-        setError('sign in first — a team needs a captain with a key.');
-      } else if (err instanceof ApiError) {
-        setError(err.body || `the circle would not close (${err.status})`);
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (done) {
+  if (receipt) {
     return (
       <>
         <PageHeader
@@ -60,14 +27,15 @@ export default function NewTeamPage() {
         <section className="mx-auto w-full max-w-2xl px-6 py-12">
           <div className="ascii-frame p-6 mb-6">
             <p className="font-mono text-[0.78rem] text-primary mb-3">▸ team summoned</p>
-            <p className="font-display italic text-2xl text-fg mb-1">{name}</p>
+            <p className="font-display italic text-2xl text-fg mb-1">{receipt.display_name}</p>
             <p className="text-fg-muted text-[0.95rem] leading-relaxed mb-4">
               {blurb || 'No blurb yet — you can write one any time.'}
             </p>
             <div className="font-mono text-[0.82rem] space-y-1 pt-3 border-t border-rule">
+              <p className="text-fg-muted break-all">receipt · {receipt.id}</p>
               <p>
                 <span className="text-fg-dim">invite code   </span>
-                <span className="text-warm">{inviteCode ?? 'demo mode — none minted'}</span>
+                <span className="text-warm">{receipt.invite_code}</span>
               </p>
               <p>
                 <span className="text-fg-dim">members       </span>
@@ -100,6 +68,7 @@ export default function NewTeamPage() {
 
       <section className="mx-auto w-full max-w-2xl px-6 py-12">
         <form onSubmit={submit} className="space-y-6">
+          <ActionNotice action="teams" />
           <label className="block">
             <span className="font-mono text-[0.72rem] uppercase tracking-widest text-fg-dim">
               team name
@@ -107,6 +76,7 @@ export default function NewTeamPage() {
             <input
               type="text"
               required
+              readOnly={busy}
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="the_owls"
@@ -121,6 +91,7 @@ export default function NewTeamPage() {
             </span>
             <textarea
               rows={4}
+              readOnly={busy}
               value={blurb}
               onChange={(e) => setBlurb(e.target.value)}
               placeholder="A Lisbon collective. Four humans plus two agents…"
@@ -131,14 +102,10 @@ export default function NewTeamPage() {
             </p>
           </label>
 
-          <div className="flex items-center gap-3 pt-4 border-t border-rule">
-            {error && (
-              <p className="ascii-frame !border-danger px-3 py-2 font-mono text-[0.78rem] text-danger">
-                ✕ {error}
-              </p>
-            )}
-            <button type="submit" className="btn" disabled={busy}>
-              {busy ? 'summoning…' : 'summon the team →'}
+          <FormError message={error} />
+          <div className="flex flex-wrap items-center gap-3 pt-4 border-t border-rule">
+            <button type="submit" className="btn" disabled={disabled}>
+              {busy ? 'summoning…' : retry ? 'retry team →' : 'summon the team →'}
             </button>
             <Link
               href="/teams/"

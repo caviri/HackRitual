@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.database import get_db
+from app.models.event import Event
 
 router = APIRouter(prefix="/api/scaffold", tags=["scaffold"])
 
@@ -22,7 +27,9 @@ router = APIRouter(prefix="/api/scaffold", tags=["scaffold"])
 # Path resolution
 # ------------------------------------------------------------------ #
 _HERE = Path(__file__).resolve().parent          # backend/app/routers/
-_REPO = _HERE.parent.parent.parent               # repo root
+_BACKEND = _HERE.parent.parent
+# Source layout is src/backend. The production image contains only /app/backend.
+_REPO = _BACKEND.parents[1] if _BACKEND.parent.name == "src" else _BACKEND.parent
 _KANBAN = _REPO / "kanban"
 _DOCS = _REPO / "docs"
 
@@ -132,37 +139,26 @@ def get_doc(filename: str) -> dict:
         raise HTTPException(status_code=400, detail="Only .md files are supported")
 
     for search_dir in [_DOCS, _REPO]:
+        if search_dir == _REPO and filename not in _ROOT_DOCS:
+            continue
         p = search_dir / filename
-        if p.is_file():
+        if p.is_file() and not p.is_symlink():
             return {"filename": filename, "content": p.read_text(encoding="utf-8")}
 
     raise HTTPException(status_code=404, detail=f"Doc {filename!r} not found")
 
 
 @router.get("/status", summary="Project status and aggregate stats")
-def get_status() -> dict:
+def get_status(db: Session = Depends(get_db)) -> dict:
     """Return aggregate project stats and live event state from the database."""
     tickets = list_tickets()
     by_col: dict[str, list] = {}
     for t in tickets:
         by_col.setdefault(t.get("column", "backlog"), []).append(t)
 
-    event_state = "unknown"
-    event_id = "unknown"
-    try:
-        from app.config import settings
-        from app.models.event import Event
-
-        event_id = settings.event_id
-        db = SessionLocal()
-        try:
-            ev = db.get(Event, settings.event_id)
-            if ev:
-                event_state = ev.state
-        finally:
-            db.close()
-    except Exception:
-        pass
+    event_id = settings.event_id
+    event = db.get(Event, event_id)
+    event_state = event.state if event else "unknown"
 
     return {
         "event_id": event_id,

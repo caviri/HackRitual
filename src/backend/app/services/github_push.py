@@ -40,18 +40,21 @@ async def run_push(payload: dict) -> dict:
     `payload`: {export_id, redaction_mode, branch, commit_message}. Repo/token come
     from settings. Returns the GitHub result; raises on any failure.
     """
+    # Validate again at execution time, including jobs queued before an upgrade.
+    if payload.get("redaction_mode", "public") != "public":
+        raise ValueError("Only public exports can be published.")
     repo = settings.github_export_repo
     token = settings.github_token
     if not repo or not token:
         raise RuntimeError("GITHUB_EXPORT_REPO and GITHUB_TOKEN must be set")
 
-    redaction = RedactionConfig(mode=payload.get("redaction_mode", "public"))
+    redaction = RedactionConfig(mode="public", include_audit=payload.get("include_audit", True))
     with SessionLocal() as db:
         files = bundle_files(db, redaction)
         files.update(static_site.generate(db))
 
     violations = github_service.validate_no_secrets(
-        files, [settings.jwt_secret, token]
+        files, [settings.jwt_secret, settings.access_key_secret or "", token]
     )
     if violations:
         raise RuntimeError("; ".join(violations))

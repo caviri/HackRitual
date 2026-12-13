@@ -15,6 +15,9 @@ export default defineConfig({
   reporter: 'line',
   use: {
     baseURL: process.env.HACKRITUAL_BASE_URL ?? 'http://localhost:3000',
+    launchOptions: {
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+    },
     screenshot: 'only-on-failure',
     viewport: { width: 1280, height: 800 },
   },

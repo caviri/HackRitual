@@ -21,9 +21,26 @@ from datetime import datetime, timedelta
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.models.submission import Submission
 from app.models.task import Task
+from app.services.event import require_scoring
 
 TASK_TYPES = ("score_submission", "export_bundle", "push_github")
+
+
+def has_pending_scores(db: Session, event_id: str) -> bool:
+    return (
+        db.query(Task.id)
+        .join(Submission, Submission.id == Task.ref_id)
+        .filter(
+            Task.type == "score_submission",
+            Task.status.in_(("queued", "running")),
+            Submission.event_id == event_id,
+            Submission.status != "withdrawn",
+        )
+        .first()
+        is not None
+    )
 
 
 def enqueue(
@@ -33,8 +50,10 @@ def enqueue(
     payload: dict | None = None,
     delay_seconds: int = 0,
     max_attempts: int = 3,
+    *,
+    commit: bool = True,
 ) -> Task:
-    """Add a task to the queue. Commits."""
+    """Add a task now, or as part of a larger transaction."""
     now = datetime.utcnow()
     task = Task(
         type=task_type,
@@ -46,8 +65,9 @@ def enqueue(
         available_at=now + timedelta(seconds=delay_seconds),
     )
     db.add(task)
-    db.commit()
-    db.refresh(task)
+    if commit:
+        db.commit()
+        db.refresh(task)
     return task
 
 
@@ -163,6 +183,8 @@ def retry_task(db: Session, task_id: str) -> Task | None:
     task = db.get(Task, task_id)
     if task is None:
         return None
+    if task.type == "score_submission":
+        require_scoring(db)
     task.status = "queued"
     task.attempts = 0
     task.available_at = datetime.utcnow()

@@ -4,7 +4,9 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
 import { DitheredImage } from '../../components/dithered-image';
-import { useStage } from '../../lib/use-stage';
+import { useEvent } from '../../lib/use-stage';
+import { memberships } from '../../components/event-form';
+import { displayInstant } from '../../lib/time';
 import {
   api,
   backendPresent,
@@ -26,7 +28,7 @@ const STATUS_TONE: Record<string, string> = {
 };
 
 export default function OverviewPage() {
-  const data = useStage();
+  const { stage: data, can, event } = useEvent();
   const [live, setLive] = useState<boolean | null>(null);
   const [me, setMe] = useState<MeDTO | null | undefined>(undefined);
   const [myProjects, setMyProjects] = useState<ProjectDTO[]>([]);
@@ -39,21 +41,18 @@ export default function OverviewPage() {
   useEffect(() => {
     void api.me().then(async (u) => {
       setMe(u);
-      if (!u?.participant) return;
-      const pid = u.participant.id;
-      // All projects, then filter to those proposed by my participant
-      const projects = await api.projects();
-      setMyProjects(projects.filter((p) => p.proposed_by_participant_id === pid));
-      // All submissions where I am the team-participant
-      const subs = await api.submissions();
-      setMySubs(subs.filter((s) => s.participant_id === pid));
+      const ids = new Set(memberships(u).map((p) => p.id));
+      if (!ids.size) return;
+      const [projects, subs] = await Promise.all([api.projects(), api.mySubmissions()]);
+      setMyProjects(projects.filter((p) => ids.has(p.proposed_by_participant_id)));
+      setMySubs(subs.filter((s) => ids.has(s.participant_id)));
     });
   }, []);
 
   const subtitle = {
     DRAFT: 'The ritual has not begun. Reserve your seat — the gates will open soon.',
     OPEN: 'Your team, your project, what is being asked of you next.',
-    FROZEN: 'Your submission is sealed. The judges deliberate.',
+    FROZEN: 'The forge is closed. Judges weigh only final versions.',
     FINAL: 'The verdict, with you in it.',
     ARCHIVED: 'The record of what was. You may dispel this container at any time.',
   }[data.state];
@@ -61,6 +60,8 @@ export default function OverviewPage() {
   // ── REAL mode (authed user with participant) ──
   if (me && me.participant) {
     const handle = me.participant.display_name;
+    const confirmed = me.participant.status === 'active' && !me.participant.is_waiting;
+    const identity = (id: string) => memberships(me).find((p) => p.id === id)?.display_name;
     return (
       <>
         <PageHeader
@@ -78,12 +79,12 @@ export default function OverviewPage() {
                 <h2 className="font-display italic text-2xl text-fg">
                   your projects
                 </h2>
-                <Link
+                {confirmed && can('propose') && <Link
                   href="/projects/new/"
                   className="font-mono text-[0.72rem] uppercase tracking-widest text-fg-muted hover:text-primary"
                 >
                   ◆ propose one →
-                </Link>
+                </Link>}
               </div>
               {myProjects.length === 0 ? (
                 <div className="ascii-frame p-6 text-center">
@@ -91,12 +92,13 @@ export default function OverviewPage() {
                     $ you.projects() → []
                   </p>
                   <p className="ritual text-fg-muted text-[1rem] max-w-md mx-auto mb-4">
-                    You have not proposed anything yet. Speak it plainly — others
-                    will gather around it.
+                    {me.participant.is_waiting
+                      ? 'You are on the waiting list. Once a seat opens, you can participate during the scheduled windows.'
+                      : 'No proposals yet.'}
                   </p>
-                  <Link href="/projects/new/" className="btn">
+                  {confirmed && can('propose') && <Link href="/projects/new/" className="btn">
                     propose a project →
-                  </Link>
+                  </Link>}
                 </div>
               ) : (
                 <ul className="grid gap-4">
@@ -114,7 +116,7 @@ export default function OverviewPage() {
                         />
                         <div className="p-5">
                           <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-2">
-                            your project ·{' '}
+                            {identity(p.proposed_by_participant_id)} ·{' '}
                             <span
                               className={
                                 p.status === 'approved'
@@ -143,13 +145,13 @@ export default function OverviewPage() {
 
             {/* my submissions */}
             <article>
-              <h2 className="font-display italic text-2xl text-fg mb-4">
-                your submissions
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <h2 className="font-display italic text-2xl text-fg">your submissions</h2>
+                {confirmed && can('submit') && <Link href="/submissions/new/" className="btn">start a draft →</Link>}
+              </div>
               {mySubs.length === 0 ? (
                 <p className="ritual text-fg-muted">
-                  No versions submitted yet. Edit one of your projects to begin
-                  drafting.
+                  No versions recorded yet.
                 </p>
               ) : (
                 <ol className="font-mono text-[0.85rem]">
@@ -168,6 +170,7 @@ export default function OverviewPage() {
                             myProjects.find((p) => p.id === s.project_id)?.title ||
                             `#${s.id.slice(0, 6)}`}
                         </Link>
+                        <p className="text-fg-muted text-[0.78rem] mt-0.5">{identity(s.participant_id)}</p>
                         {s.result && (
                           <p className="text-fg-muted text-[0.78rem] mt-0.5 truncate">
                             {s.result}
@@ -194,16 +197,14 @@ export default function OverviewPage() {
                 about this ritual
               </p>
               <p className="text-fg-muted leading-relaxed text-[1rem] mb-4">
-                One container · one event · one SQLite file. Three tracks, three
-                phases. When the ritual ends, the artefact travels with you in a
-                single zip.
+                {event?.title} · <Link href="/timeline/" className="text-primary underline">See the event timeline</Link>
               </p>
-              <Link
-                href="/pages/rites/"
+              <a
+                href="/pages/"
                 className="font-mono text-[0.78rem] text-primary hover:underline"
               >
-                read the rites in full →
-              </Link>
+                read the event pages →
+              </a>
             </article>
           </div>
 
@@ -228,8 +229,8 @@ export default function OverviewPage() {
                 </li>
                 <li>
                   <span className="text-fg-dim">status   </span>
-                  <span className={me.participant.is_waiting ? 'text-warm' : 'text-primary'}>
-                    {me.participant.is_waiting ? '▒ waitlist' : '◆ confirmed'}
+                  <span className={confirmed ? 'text-primary' : 'text-warm'}>
+                    {me.participant.is_waiting ? '▒ waitlist' : confirmed ? '◆ confirmed' : me.participant.status}
                   </span>
                 </li>
                 {me.role === 'admin' && (
@@ -248,11 +249,11 @@ export default function OverviewPage() {
               <ul className="font-mono text-[0.82rem] space-y-2">
                 <li>
                   <span className="text-fg-dim">state   </span>
-                  <span className="text-primary">{data.state}</span>
+                  <span className="text-primary">{event?.state ?? 'unavailable'}</span>
                 </li>
                 <li>
-                  <span className="text-fg-dim">in      </span>
-                  <span className="text-fg">{data.participantCount}</span>
+                  <span className="text-fg-dim">ends    </span>
+                  <span className="text-fg">{event && displayInstant(event.end)}</span>
                 </li>
               </ul>
             </div>
@@ -263,8 +264,9 @@ export default function OverviewPage() {
               </p>
               <ul className="space-y-2 font-mono text-[0.85rem]">
                 <li><Link href="/profile/" className="text-fg-muted hover:text-primary">▸ your portrait</Link></li>
+                <li><Link href="/teams/" className="text-fg-muted hover:text-primary">▸ teams and invitations</Link></li>
                 <li><Link href="/profile/agents/" className="text-fg-muted hover:text-primary">▸ your agents</Link></li>
-                <li><Link href={`/participant/?id=${me.participant.id}`} className="text-fg-muted hover:text-primary">▸ your public page</Link></li>
+                {confirmed && <li><Link href={`/participant/?id=${me.participant.id}`} className="text-fg-muted hover:text-primary">▸ your public page</Link></li>}
                 <li><Link href="/projects/" className="text-fg-muted hover:text-primary">▸ browse all projects</Link></li>
                 <li><Link href="/log/" className="text-fg-muted hover:text-primary">▸ the ritual log</Link></li>
                 {me.role === 'admin' && (
@@ -292,7 +294,7 @@ export default function OverviewPage() {
           <div className="space-y-8">
             <article className="ascii-frame p-8 text-center">
               <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-3">
-                $ auth.me() → null
+                {me?.role === 'admin' ? '✦ keeper' : 'your account'}
               </p>
               <p className="ritual text-fg-muted text-[1.05rem] max-w-md mx-auto mb-6">
                 {me === undefined
@@ -301,9 +303,11 @@ export default function OverviewPage() {
                     ? 'Your account is signed in, but no participant seat is bound to it yet.'
                     : 'No session found. Sign in to take your place in the circle.'}
               </p>
-              <Link href="/signin/" className="btn">
-                sign in →
-              </Link>
+              {me?.role === 'admin' ? (
+                <Link href="/admin/" className="btn">admin console →</Link>
+              ) : me ? (
+                <Link href="/profile/" className="btn">your profile →</Link>
+              ) : me === null && <Link href="/signin/" className="btn">sign in →</Link>}
             </article>
 
             <article className="ascii-frame p-6">
@@ -314,12 +318,12 @@ export default function OverviewPage() {
                 One container · one event · one SQLite file. When the ritual
                 ends, the artefact travels with you in a single zip.
               </p>
-              <Link
-                href="/pages/rites/"
+              <a
+                href="/pages/"
                 className="font-mono text-[0.78rem] text-primary hover:underline"
               >
-                read the rites in full →
-              </Link>
+                read the event pages →
+              </a>
             </article>
           </div>
 
@@ -331,7 +335,7 @@ export default function OverviewPage() {
               <ul className="font-mono text-[0.82rem] space-y-2">
                 <li>
                   <span className="text-fg-dim">state    </span>
-                  <span className="text-primary">{data.state}</span>
+                  <span className="text-primary">{event?.state ?? 'unavailable'}</span>
                 </li>
               </ul>
             </div>
@@ -341,7 +345,7 @@ export default function OverviewPage() {
                 quick paths
               </p>
               <ul className="space-y-2 font-mono text-[0.85rem]">
-                <li><Link href="/signin/" className="text-primary hover:underline">▸ sign in to claim a participant</Link></li>
+                {me === null && <li><Link href="/signin/" className="text-primary hover:underline">▸ sign in</Link></li>}
                 <li><Link href="/projects/" className="text-fg-muted hover:text-primary">▸ browse projects</Link></li>
                 <li><Link href="/log/" className="text-fg-muted hover:text-primary">▸ the ritual log</Link></li>
               </ul>
@@ -425,12 +429,12 @@ export default function OverviewPage() {
               The Forge of Light-and-Lichen is a 48-hour gathering for work that
               treats software like a garden — sown, tended, harvested.
             </p>
-            <Link
-              href="/pages/rites/"
+            <a
+              href="/pages/"
               className="font-mono text-[0.78rem] text-primary hover:underline"
             >
-              read the rites in full →
-            </Link>
+              read the event pages →
+            </a>
           </article>
         </div>
 

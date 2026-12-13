@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { PageHeader } from '../../components/page-header';
 import { api, type LeaderboardDTO, type MeDTO } from '../../lib/api';
+import { useEvent } from '../../lib/use-stage';
+import { memberships } from '../../components/event-form';
 
 const TYPE_GLYPH: Record<string, string> = {
   human: '☺',
@@ -21,30 +23,34 @@ const RANK_TONE = (rank: number) =>
         : 'text-fg-muted';
 
 export default function LeaderboardPage() {
+  const { event } = useEvent();
   const [board, setBoard] = useState<LeaderboardDTO | null>(null);
   const [me, setMe] = useState<MeDTO | null>(null);
 
-  async function load() {
-    const [b, m] = await Promise.all([api.leaderboard(), api.me()]);
-    setBoard(b);
-    setMe(m);
-  }
-
   useEffect(() => {
-    void load();
+    void api.me().then(setMe);
   }, []);
 
-  // Auto-refresh while the gates are open — the standing is still moving.
+  // Scores can still change while judging is under way. Refetch once more
+  // when results lock, even when this tab has been open since the freeze.
   useEffect(() => {
-    if (board?.event_state !== 'OPEN') return;
-    const t = setInterval(() => void load(), 30_000);
-    return () => clearInterval(t);
-  }, [board?.event_state]);
+    if (!event) return;
+    let disposed = false;
+    const load = async () => {
+      const next = await api.leaderboard();
+      if (!disposed && next.event_id) setBoard(next);
+    };
+    void load();
+    const timer = ['OPEN', 'FROZEN'].includes(event.state)
+      ? setInterval(() => { if (!document.hidden) void load(); }, 30_000)
+      : undefined;
+    return () => { disposed = true; clearInterval(timer); };
+  }, [event?.id, event?.state]);
 
   const entries = board?.entries ?? [];
   const isFinal =
     board?.event_state === 'FINAL' || board?.event_state === 'ARCHIVED';
-  const myParticipantId = me?.participant?.id;
+  const mine = new Set(memberships(me).map((p) => p.id));
 
   const subtitle = isFinal
     ? 'The verdict is inscribed. These marks are final.'
@@ -94,12 +100,12 @@ export default function LeaderboardPage() {
               </thead>
               <tbody>
                 {entries.map((e) => {
-                  const mine = e.participant.id === myParticipantId;
+                  const isMine = mine.has(e.participant.id);
                   return (
                     <tr
                       key={e.participant.id}
                       className={`border-t border-rule transition-colors ${
-                        mine ? 'bg-primary/10' : 'hover:bg-bg-elev/60'
+                        isMine ? 'bg-primary/10' : 'hover:bg-bg-elev/60'
                       }`}
                     >
                       <td
@@ -117,7 +123,7 @@ export default function LeaderboardPage() {
                         >
                           {e.participant.display_name}
                         </Link>
-                        {mine && (
+                        {isMine && (
                           <span className="ml-2 text-[0.62rem] uppercase tracking-widest text-primary">
                             you
                           </span>

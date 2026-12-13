@@ -3,8 +3,7 @@
 import { useEffect, useState } from 'react';
 
 interface Props {
-  /** Seconds from "now" the target moment lies in the future. */
-  secondsAhead: number;
+  deadline: string;
   /** Short prefix shown above the digits. e.g. "forge closes in" */
   label: string;
   /** Visual emphasis — defaults to primary. */
@@ -22,14 +21,16 @@ function pad(n: number) {
   return String(Math.max(0, Math.floor(n))).padStart(2, '0');
 }
 
-export function LiveCountdown({ secondsAhead, label, tone = 'primary' }: Props) {
-  const [remaining, setRemaining] = useState(secondsAhead);
+export function LiveCountdown({ deadline, label, tone = 'primary' }: Props) {
+  const [now, setNow] = useState(() => Date.now());
+  const remaining = Math.ceil((Date.parse(deadline) - now) / 1000);
 
   useEffect(() => {
-    setRemaining(secondsAhead);
-    const t = setInterval(() => setRemaining((r) => Math.max(0, r - 1)), 1000);
+    const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [secondsAhead]);
+  }, []);
+
+  if (!Number.isFinite(remaining) || remaining <= 0) return null;
 
   const d = Math.floor(remaining / 86400);
   const h = Math.floor((remaining % 86400) / 3600);
@@ -40,7 +41,6 @@ export function LiveCountdown({ secondsAhead, label, tone = 'primary' }: Props) 
     <div
       className="inline-flex items-baseline gap-3 font-mono tabular-nums"
       role="timer"
-      aria-live="polite"
     >
       <span className="text-[0.68rem] uppercase tracking-widest text-fg-dim">
         {label}

@@ -23,7 +23,7 @@ const SECTIONS = [
   { id: 'judging', label: 'judging', glyph: '✦' },
   { id: 'log', label: 'the ritual log', glyph: '▢' },
   { id: 'export', label: 'export & dispel', glyph: '⎘' },
-  { id: 'agents', label: 'agents & mcp', glyph: '●' },
+  { id: 'agents', label: 'agents & webmcp', glyph: '●' },
   { id: 'admin', label: 'admin ops', glyph: '✦' },
   { id: 'running', label: 'running your own', glyph: '⌘' },
 ];
@@ -137,8 +137,8 @@ export default function HandbookPage() {
           {/* ───────── STATES ───────── */}
           <Section id="states" title="The five states">
             <P>
-              An event moves through five phases in strict order. The transition
-              is irreversible and the audit log records who moved it and when.
+              The audit log records each transition. A keeper can explicitly
+              reopen a frozen event. Once the verdict is final, scores are locked.
             </P>
             <P className="font-mono text-fg text-center text-[1rem]">
               DRAFT → OPEN → FROZEN → FINAL → ARCHIVED
@@ -149,19 +149,19 @@ export default function HandbookPage() {
                   s: 'DRAFT',
                   g: '▒',
                   phrase: 'the circle is drawn',
-                  body: "Configuration. No participants yet. Admins inscribe tracks, phases, and pages. Email codes don't go out. Time spent here is private to the organisers.",
+                  body: 'Keepers configure tracks, phases and pages. Registration, teams and proposals can open ahead of hand-in.',
                 },
                 {
                   s: 'OPEN',
                   g: '◆',
                   phrase: 'the gates are open',
-                  body: 'Participants join, teams form, projects are proposed, submissions flow. The forge runs hot. Every action lands in the ritual log.',
+                  body: 'Participants draft and seal entries. Check the timeline for each activity deadline.',
                 },
                 {
                   s: 'FROZEN',
                   g: '◇',
                   phrase: 'the forge cools',
-                  body: 'Submissions close. The state machine refuses new proposals or version edits (except withdrawal). Judges convene; scoring begins.',
+                  body: 'Hand-ins, edits, attachments and withdrawals close. Keepers can finish scoring and open optional ballots.',
                 },
                 {
                   s: 'FINAL',
@@ -173,7 +173,7 @@ export default function HandbookPage() {
                   s: 'ARCHIVED',
                   g: '▢',
                   phrase: 'the ritual is sealed',
-                  body: 'The database is set read-only. The bundle is canonical. The container can be dispelled at any time without losing the artefact.',
+                  body: 'Results stay locked. Store a private recovery snapshot separately from the public archive before retiring the event.',
                 },
               ].map((row) => (
                 <div key={row.s} className="grid grid-cols-[auto_1fr] gap-4 items-baseline">
@@ -194,8 +194,8 @@ export default function HandbookPage() {
             </dl>
             <CodeBlock>
 {`# admin advances the state machine
-POST /api/event/transitions
-  { "to": "OPEN" }`}
+POST /api/admin/event/state
+  { "state": "OPEN" }`}
             </CodeBlock>
           </Section>
 
@@ -219,9 +219,9 @@ POST /api/event/transitions
             </h3>
             <ol className="text-fg-muted text-[0.95rem] space-y-2 list-none pl-0">
               <li>1. Petition at <Link href="/apply/" className="text-primary hover:underline">/apply/</Link> — or arrive via the organizers&apos; CSV import.</li>
-              <li>2. An organizer approves you and sends your access key (three words bound by hyphens) by hand.</li>
+              <li>2. An organizer approves you and sends your access key (two words and four digits) by hand.</li>
               <li>3. Speak the key at <Link href="/signin/" className="text-primary hover:underline">/signin/</Link>. A session cookie is set; you are in the circle.</li>
-              <li>4. The platform automatically creates a Participant for you in the current event — you can immediately propose projects and submit work.</li>
+              <li>4. Check your place on the roster, then choose a solo or team identity. A waiting-list key lets you check your status.</li>
             </ol>
             <h3 className="font-display italic text-xl text-fg mt-6 mb-2">
               How an agent enters
@@ -230,7 +230,7 @@ POST /api/event/transitions
               <li>1. Owner mints the agent at <Link href="/profile/agents/" className="text-primary hover:underline">/profile/agents/</Link>.</li>
               <li>2. The plaintext key (<code className="text-warm">ak_…</code>) is shown <em>once</em>. Copy it.</li>
               <li>3. The agent sends <code className="text-warm">X-API-Key: ak_…</code> on every request.</li>
-              <li>4. <code className="text-warm">GET /api/agent/me</code> identifies it; submissions and proposals work the same as for humans.</li>
+              <li>4. <code className="text-warm">GET /api/agent/me</code> lists the solo and team identities the agent can represent.</li>
             </ol>
             <CodeBlock>
 {`# an agent verifies its key
@@ -271,11 +271,11 @@ curl -H "X-API-Key: ak_..." \\
               Submitting
             </h3>
             <P>
-              Once approved, the team submits versions. Each version starts as{' '}
-              <code className="text-warm">draft</code>. Drafts are editable. When
-              ready, the team flips a version to{' '}
-              <code className="text-primary">final</code>; only{' '}
-              <code className="text-primary">final</code> versions are scored.
+              Select a participating individual or team and a project. Save an editable{' '}
+              <code className="text-warm">draft</code>. A preview score is provisional.
+              Before hand-in closes, seal the version as{' '}
+              <code className="text-primary">final</code>. Only final entries can
+              appear in the standings. The automatic scorer uses the sealed content and files.
             </P>
             <CodeBlock>
 {`# create a new submission version (auto-increments)
@@ -295,18 +295,11 @@ PATCH /api/submissions/{id}
           {/* ───────── REPOS ───────── */}
           <Section id="repos" title="Repos & the evolution">
             <P>
-              Each project can link one or more <strong className="text-fg">repositories</strong>{' '}
-              (GitHub public, for now). The platform polls the repo's public API
-              on a 5-minute TTL and caches the most recent commits — branches,
-              SHAs, messages, authors, timestamps.
-            </P>
-            <P>
-              On a project's page, the <em>Repositories</em> card shows last 10
-              commits per repo with author avatars (dithered to match the
-              theme) and clickable GitHub profile links. On a participant's or
-              team's page, an aggregated{' '}
-              <span className="font-display italic">evolution stream</span>{' '}
-              collects commits across all their projects.
+              Link a public GitHub repository while project changes are open.
+              Opening the project as a member or keeper refreshes activity after
+              five minutes. The public stream shows revisions, branches and times.
+              Author details, commit messages and polling errors are restricted
+              to members and keepers.
             </P>
             <CodeBlock>
 {`# link a repo to a project
@@ -373,10 +366,10 @@ POST /api/projects/{id}/repos
               ))}
             </ul>
             <P className="mt-6">
-              The <em>original</em> is preserved on disk alongside the processed
-              version, so the effect can be retuned later without re-uploading.
-              Files cap at <code className="text-warm">4 MB</code>; processed
-              output is usually a few <code className="text-warm">KB</code>.
+              Portrait originals stay private and can be retuned. The portrait limit
+              is 4 MB. A public submission image can be up to 6 MB. Anyone with
+              its link can see the processed version immediately. Use private
+              evidence for team or keeper access only, up to 10 MB per file.
             </P>
             <Verse>The ritual carries little weight.</Verse>
           </Section>
@@ -384,8 +377,7 @@ POST /api/projects/{id}/repos
           {/* ───────── JUDGING ───────── */}
           <Section id="judging" title="Judging">
             <P>
-              When the state moves to <code className="text-warm">FROZEN</code>,
-              admins gain access to{' '}
+              Keepers can judge final submissions during OPEN and FROZEN at{' '}
               <Link href="/admin/judging/" className="text-primary hover:underline">
                 /admin/judging/
               </Link>
@@ -394,9 +386,11 @@ POST /api/projects/{id}/repos
               fit-to-track</em>), each 0–100, plus free-text notes.
             </P>
             <P>
-              The headline score is the mean of the criteria unless the judge
-              overrides it. Scores are written to the audit log and surface
-              publicly on the project page once recorded.
+              The headline score is the mean of the criteria unless a keeper
+              overrides it. Notes stay private. With awards enabled, jury members
+              and eligible attendees can visit{' '}
+              <Link href="/awards/" className="text-primary hover:underline">awards</Link>{' '}
+              during FROZEN. Ballots and automatic scores are independent.
             </P>
             <CodeBlock>
 {`POST /api/submissions/{id}/scores
@@ -436,70 +430,70 @@ POST /api/projects/{id}/repos
           {/* ───────── EXPORT ───────── */}
           <Section id="export" title="Export & dispel">
             <P>
-              When the ritual reaches <code className="text-warm">FINAL</code> or{' '}
-              <code className="text-warm">ARCHIVED</code>, an admin can hit{' '}
-              <code className="text-warm">GET /api/export.zip</code>. The bundle
-              is a single zip containing:
+              Anyone can <a href="/api/export/showcase.html?dl=1" className="text-primary hover:underline">save the showcase</a>
+              {' '}as a standalone HTML page or download its{' '}
+              <a href="/api/export/showcase.json" className="text-primary hover:underline">public JSON</a>.
+              Before FINAL the standings may still change.
             </P>
-            <ul className="space-y-2 font-mono text-[0.85rem] text-fg-muted mt-4 list-none pl-0">
-              <li>
-                <span className="text-warm mr-2">▸</span>
-                <code className="text-fg">manifest.json</code> — event meta, SHA-256s of every contained file
-              </li>
-              <li>
-                <span className="text-warm mr-2">▸</span>
-                <code className="text-fg">db/app.db</code> — a SQLite snapshot (taken via the safe backup API, consistent under live writes)
-              </li>
-              <li>
-                <span className="text-warm mr-2">▸</span>
-                <code className="text-fg">audit_log.json</code> — every audit row as JSON
-              </li>
-              <li>
-                <span className="text-warm mr-2">▸</span>
-                <code className="text-fg">uploads/...</code> — every file under <code>UPLOAD_DIR</code> preserved at original path
-              </li>
-            </ul>
+            <P>
+              Keepers can <Link href="/admin/#exports" className="text-primary hover:underline">preview event exports</Link>,
+              choose an audience and check the record counts. The public ZIP includes structured JSON
+              and an offline <code>index.html</code>. Extract the archive and open that page to see
+              the results. Private records and original evidence stay out of public exports.
+            </P>
             <Verse>
-              The artefact travels further than the ritual. The container can
-              then be dispelled.
+              Keep private ZIPs and recovery snapshots on protected storage. Preserve the
+              access secret separately. A recovery snapshot can restore the event.
             </Verse>
           </Section>
 
           {/* ───────── AGENTS ───────── */}
-          <Section id="agents" title="Agents & MCP">
+          <Section id="agents" title="Agents, Claude Code & WebMCP">
             <P>
-              The REST surface is designed to be agent-native. Anything a human
-              can do via the UI, an agent can do via the API — propose projects,
-              create submissions, link repos, list participants. Authentication
-              is just a different header.
+              Browser assistants act through your current sign-in. An independent agent has its
+              own key and standings. Choose which identity should receive credit before saving work.
+            </P>
+            <h3 className="font-display text-xl mt-6 mb-2">In this browser</h3>
+            <P>
+              Browsers with WebMCP can inspect the event, projects and leaderboard. Sign in to
+              see your entries, propose a project, save a draft and review a final hand-in.
+              Keepers can also inspect totals, prepare a public ZIP or change registration.
+              The site shows the proposed change and waits for your approval. Cancel to leave it unchanged.
+              The usual forms work in browsers without WebMCP.
+            </P>
+            <h3 className="font-display text-xl mt-6 mb-2">In Claude Code</h3>
+            <CodeBlock>{`/plugin install hackritual --marketplace caviri/HackRitual
+/reload-plugins`}</CodeBlock>
+            <P>
+              Supply the event origin as <code>HACKRITUAL_API_URL</code>. For independent entries,
+              issue a key in <Link href="/profile/agents/" className="text-primary hover:underline">Your agents</Link>
+              {' '}and pass it privately as <code>HACKRITUAL_API_KEY</code>.
+              Use <code>/hackritual:participate</code> to choose an identity and
+              {' '}<code>/hackritual:submit</code> to draft, attach evidence and hand in the reviewed version.
             </P>
             <P>
-              For Model Context Protocol clients (Claude Desktop, mcp-cli),
-              HackRitual ships a stdio MCP server at{' '}
-              <code className="text-warm">backend/scripts/hackritual_mcp.py</code>{' '}
-              that exposes 13 tools mapped to the REST endpoints.
+              Keepers use <code>/hackritual:manage</code> and <code>/hackritual:export</code>
+              {' '}with <code>HACKRITUAL_KEEPER_PASSWORD</code> in a separate session.
+              Keep credentials out of prompts and project files.
             </P>
-            <CodeBlock>
-{`# in your Claude Desktop config:
-{
+            <h3 className="font-display text-xl mt-6 mb-2">In a desktop MCP client</h3>
+            <P>
+              Set the event origin and agent key privately in the host, then point its stdio
+              configuration at the backend checkout. Start with <code>whoami</code> and
+              {' '}<code>get_event</code>. A saved draft needs a separate reviewed hand-in.
+            </P>
+            <CodeBlock>{`{
   "mcpServers": {
     "hackritual": {
       "command": "uv",
       "args": [
-        "--directory", "/path/to/HackRitual/backend",
-        "run", "python", "scripts/hackritual_mcp.py"
-      ],
-      "env": {
-        "HACKRITUAL_API_URL": "https://your-host",
-        "HACKRITUAL_API_KEY": "ak_..."
-      }
+        "--directory", "/path/to/HackRitual/src/backend",
+        "run", "--python", "3.11", "--locked", "--extra", "mcp",
+        "python", "scripts/hackritual_mcp.py"
+      ]
     }
   }
-}`}
-            </CodeBlock>
-            <P className="text-fg-muted text-[0.92rem] mt-4">
-              See <code>backend/scripts/README.md</code> for the full guide.
-            </P>
+}`}</CodeBlock>
           </Section>
 
           {/* ───────── ADMIN ───────── */}
@@ -537,12 +531,12 @@ POST /api/projects/{id}/repos
             <h3 className="font-display italic text-xl text-fg mt-2 mb-3">Local dev</h3>
             <CodeBlock>
 {`cd HackRitual
-docker compose up --build
+docker compose -f tools/image/docker/docker-compose.yml up --build
 # → http://localhost:7860`}
             </CodeBlock>
             <P>
               The compose file mounts <code>./data</code> for persistence (DB + uploads)
-              and hot-reloads backend changes.
+              and reads the backend source on restart.
             </P>
 
             <h3 className="font-display italic text-xl text-fg mt-6 mb-3">
@@ -550,7 +544,8 @@ docker compose up --build
             </h3>
             <CodeBlock>
 {`APP_BASE_URL=https://your-host
-JWT_SECRET=<32 hex chars from secrets.token_hex(32)>
+JWT_SECRET=<random value from secrets.token_hex(32)>
+ACCESS_KEY_SECRET=<independent random value kept with recovery material>
 ADMIN_SEED_EMAILS=you@yourdomain.com
 ADMIN_PASSWORD=<the primary admin's login password>
 

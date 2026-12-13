@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "title": "Garden Data Lab",
+  "public": {
+    "theme": "hacker-solarpunk",
+    "welcome": "Build a small tool that helps a community garden understand its own observations.",
+    "location": "The garden classroom and online",
+    "application_intro": "Tell us what you want to measure. The garden stewards review applications and send keys directly.",
+    "organizer_email": "garden@example.org",
+    "credential_subject": "Joining {event}",
+    "credential_intro": "Welcome to {event}. Open the materials page to find the observation sheets."
+  },
+  "features": {
+    "registration_open": true,
+    "agent_policy": "allowed",
+    "auto_score": true
+  },
+  "pages": [
+    {
+      "slug": "arrival",
+      "title": "Meeting the stewards",
+      "content": "## Arrival\n\nMeet at the classroom next to the greenhouse. Remote teams will receive the call details from a steward."
+    },
+    {
+      "slug": "materials",
+      "title": "Observation sheets",
+      "content": "## Start with one garden bed\n\nRecord the date, bed number and observed shade. Share a small example with your submission."
+    }
+  ]
+}

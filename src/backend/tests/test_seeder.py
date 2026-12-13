@@ -72,7 +72,8 @@ def test_demo_users_have_passwords_and_roles(seeded):
         users = db.query(User).filter(User.email.like("%@demo.rite")).all()
         assert len(users) == 6
         for u in users:
-            assert re.fullmatch(r"[a-z]+-[a-z]+-\d{4}", u.access_password), u.email
+            assert re.fullmatch(r"[a-f0-9]{64}", u.access_key_verifier), u.email
+            assert u.publish_profile and u.publish_portrait
             assert u.last_login_at is not None
         judges = [u for u in users if u.role == "judge"]
         assert len(judges) == 2
@@ -88,7 +89,9 @@ def test_portraits_exist_on_disk(seeded):
         users = db.query(User).filter(User.email.like("%@demo.rite")).all()
         for u in users:
             assert u.portrait_path and (root / u.portrait_path).exists()
-            assert u.portrait_original_path and (root / u.portrait_original_path).exists()
+            assert u.portrait_original_path
+            assert (Path(settings.private_upload_dir) / u.portrait_original_path).exists()
+            assert not (root / u.portrait_original_path).exists()
             assert u.portrait_effect == "dither"
 
 
@@ -156,16 +159,15 @@ def test_team_membership_links(seeded):
 
 
 def test_files_match_disk_sha(seeded):
-    from app.config import settings
     from app.database import SessionLocal
     from app.models.file import File
+    from app.utils.files import get_upload_path
 
-    root = Path(settings.upload_dir)
     with SessionLocal() as db:
         files = db.query(File).all()
         assert files
         for f in files:
-            data = (root / f.path).read_bytes()
+            data = get_upload_path(f.path).read_bytes()
             assert hashlib.sha256(data).hexdigest() == f.sha256
             assert f.size_bytes == len(data)
 

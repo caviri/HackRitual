@@ -9,6 +9,62 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Agent workflows and exports
+
+- The Claude Code plugin includes participation, submission, keeper and
+  export skills. The client uses Python 3.11+ with no third-party packages.
+- WebMCP exposes tools for the current browser session. Changes require a
+  review on the page. Existing forms work without WebMCP.
+- Agents can discover their own participant and team IDs. The review
+  endpoint binds a hand-in to the text and attachments that were checked.
+  For stdio MCP clients, replace status changes through `update_submission`
+  with `finalize_submission` or `withdraw_submission`.
+- Keepers can preview archives by audience. Public ZIPs include an offline
+  showcase and structured records. Evidence storage and recovery support
+  long Windows paths.
+
+### Live event readiness
+
+- Live applications, team creation, proposals and submissions use server
+  receipts. Retrying a lost response reuses the original write. A static
+  simulation requires an explicit demo build.
+- The event clock, registration switch and optional phase windows govern both
+  browser controls and server writes. Keepers can extend one deadline with an
+  audit reason. Submitted times are normalized to UTC.
+- A person can join a team by code and select the identity for a proposal or
+  hand-in. The roster reports the full event, missing hand-ins, capacity and
+  queue order. Keepers can move a member or transfer captaincy.
+- Finalizing discards preview scores and evaluates the current text and
+  evidence when automatic scoring is enabled. Only eligible finals rank.
+  Pending scoring jobs block FINAL, and the final verdict stays locked.
+- Public profiles and portraits have independent opt-ins. Private evidence,
+  original images, drafts and raw audit metadata stay out of public archives.
+  Only public exports can be sent to GitHub. Repository activity uses a
+  separate optional read-only token, `HACKRITUAL_GITHUB_TOKEN`.
+- Added manual and rotating recovery snapshots, an offline restore command
+  and stable URLs for newly published pages.
+- Added optional application questions and ranked preferences, jury and
+  audience awards, and reusable DRAFT presets with a read-only preview.
+- Added an accessible mobile menu, a same-origin development proxy, and
+  automated checks for schema parity, API drift, browser journeys and a
+  production-image rehearsal.
+
+### Upgrade notes
+
+- Before upgrading, preserve the original database and uploads. The
+  access-key migration replaces readable credentials with HMAC verifiers.
+  It is irreversible. Preserve `ACCESS_KEY_SECRET` or the generated
+  `<DB_PATH>.access-secret` file separately from the database and backups.
+  Show and deliver keys at approval, import or replacement. See
+  [configuration](docs/configuration.md).
+- Legacy submissions without a project retain their dependent files and
+  scores under nonpublic placeholder projects. Review them before publishing.
+  Existing people start with private profile and portrait settings.
+- Recovery snapshots are private, unencrypted ZIPs. Scheduled copies default
+  to hourly during DRAFT, OPEN and FROZEN with six retained when the worker is
+  active outside demo mode. Keep a protected off-volume copy and rehearse
+  [recovery](docs/backup.md).
+
 ### Changed — no more email: admin-distributed access passwords (2026-06-10)
 
 The platform no longer sends any email. Magic-link login is replaced by a

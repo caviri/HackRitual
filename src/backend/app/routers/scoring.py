@@ -8,6 +8,7 @@ can also be served to the browser for unofficial client-side preview.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from datetime import UTC, datetime
 
@@ -32,13 +33,15 @@ from app.models.submission import Submission
 from app.models.user import User
 from app.services import task_queue, wasm_store
 from app.services.audit import log_action
+from app.services.event import EventGuard, event_for_write, require_scoring
+from app.utils.files import storage_lock
 
 admin_wasm_router = APIRouter(prefix="/api/admin/scoring", tags=["scoring"])
 public_scoring_router = APIRouter(prefix="/api/scoring", tags=["scoring"])
 
 
 @admin_wasm_router.post("/upload-wasm")
-async def upload_wasm(
+def upload_wasm(
     file: UploadFile = FastAPIFile(...),
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
@@ -52,13 +55,15 @@ async def upload_wasm(
             "WASM runtime not available on this deployment",
         )
 
-    data = await file.read()
+    from app.middleware.uploads import WASM_LIMIT, read_upload
+
+    data = read_upload(file, WASM_LIMIT, {"application/wasm", "application/octet-stream"})
     if not wasm_store.is_valid_wasm(data):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "not a valid WASM module (bad magic)"
         )
 
-    sha, _path = wasm_store.save_wasm(data)
+    sha = hashlib.sha256(data).hexdigest()
     version = f"wasm:sha256:{sha}"
 
     # Test-run with a sample input before going live.
@@ -94,16 +99,19 @@ async def upload_wasm(
         "time_limit_ms": settings.wasm_time_limit_ms,
         "memory_limit_mb": settings.wasm_memory_limit_mb,
     }
-    wasm_store.set_active_scorer(db, scorer_ref)
-    log_action(
-        db,
-        "scoring.wasm_uploaded",
-        actor_id=admin.id,
-        target_type="scorer",
-        target_id=version,
-        metadata={"size_bytes": len(data)},
-    )
-    db.commit()
+    with storage_lock:
+        EventGuard(event_for_write(db).state).require_state("DRAFT", "OPEN", "FROZEN")
+        wasm_store.save_wasm(data)
+        wasm_store.set_active_scorer(db, scorer_ref, commit=False)
+        log_action(
+            db,
+            "scoring.wasm_uploaded",
+            actor_id=admin.id,
+            target_type="scorer",
+            target_id=version,
+            metadata={"size_bytes": len(data)},
+        )
+        db.commit()
 
     return {
         "scorer_type": "wasm",
@@ -150,6 +158,7 @@ def rescore_all(
     _primary: None = Depends(require_primary_db),
 ) -> dict:
     """Queue a re-score for every non-withdrawn submission (via the task queue)."""
+    require_scoring(db)
     subs = (
         db.query(Submission.id)
         .filter(
@@ -159,7 +168,7 @@ def rescore_all(
         .all()
     )
     for (sub_id,) in subs:
-        task_queue.enqueue(db, "score_submission", ref_id=sub_id)
+        task_queue.enqueue(db, "score_submission", ref_id=sub_id, commit=False)
     log_action(
         db,
         "scoring.rescore_all",

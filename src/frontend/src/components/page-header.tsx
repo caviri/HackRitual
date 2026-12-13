@@ -1,6 +1,7 @@
 'use client';
 
-import { useStage } from '../lib/use-stage';
+import { useEvent } from '../lib/use-stage';
+import { STATIC_DEMO } from '../lib/api';
 import { BackButton } from './back-button';
 
 interface Props {
@@ -33,7 +34,7 @@ export function PageHeader({
   back,
   backLabel,
 }: Props) {
-  const data = useStage();
+  const { event, stage } = useEvent();
   return (
     <header className="border-b border-rule">
       <div className="mx-auto w-full max-w-6xl px-6 pt-10 pb-10">
@@ -49,7 +50,9 @@ export function PageHeader({
           </p>
           {chip && (
             <span className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim border border-rule px-2 py-1">
-              <span className="text-warm mr-1">{data.state.toLowerCase()}</span>· {chip}
+              {(event || STATIC_DEMO) && (
+                <span className="text-warm mr-1">{stage.state.toLowerCase()} ·</span>
+              )}{chip}
             </span>
           )}
         </div>

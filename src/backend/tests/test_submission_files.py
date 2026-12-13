@@ -175,7 +175,7 @@ class TestListAndDownload:
             headers=_headers(token),
         )
 
-        listing = await client.get(f"/api/submissions/{sub}/files")
+        listing = await client.get(f"/api/submissions/{sub}/files", headers=_headers(token))
         assert listing.status_code == 200
         files = listing.json()
         assert len(files) == 1
@@ -237,7 +237,7 @@ class TestDelete:
         )
         assert resp.status_code == status.HTTP_204_NO_CONTENT
 
-        listing = await client.get(f"/api/submissions/{sub}/files")
+        listing = await client.get(f"/api/submissions/{sub}/files", headers=_headers(token))
         assert listing.json() == []
 
 

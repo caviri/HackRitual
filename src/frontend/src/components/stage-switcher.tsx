@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { STATES, EventState, parseStageFromUrl } from '../lib/mocks';
-import { api, currentDemoStage, setDemoStage } from '../lib/api';
+import { api, currentDemoStage, setDemoStage, STATIC_DEMO } from '../lib/api';
 
 const GLYPH: Record<EventState, string> = {
   DRAFT: '▒',
@@ -16,7 +16,7 @@ const GLYPH: Record<EventState, string> = {
  * Demo bar pinned to the top of every page.
  *
  * Shows in two situations:
- * - no live backend (pure-mock demo) — flips ?stage= and the mock datasets;
+ * - explicit static preview — flips ?stage= and the mock datasets;
  * - DEMO_STAGES=true on the backend — flips the demo_stage cookie too, so
  *   every API call routes to that stage's own SQLite snapshot.
  */
@@ -35,8 +35,8 @@ export function StageSwitcher() {
     );
 
     void api.health().then((h) => {
-      if (h.demo_stages) setMode('live-stages');
-      else if (h.event_id === 'demo' || !h.db_ok) setMode('mock');
+      if (h?.demo_stages) setMode('live-stages');
+      else if (STATIC_DEMO) setMode('mock');
       else setMode('hidden');
     });
   }, []);
@@ -52,12 +52,6 @@ export function StageSwitcher() {
     setDemoStage(null);
     const url = new URL(window.location.href);
     url.searchParams.delete('stage');
-    // The stage hook pins ?stage= in sessionStorage — clear it too.
-    try {
-      sessionStorage.clear();
-    } catch {
-      /* ignore */
-    }
     window.location.href = url.toString();
   }
 
@@ -67,7 +61,7 @@ export function StageSwitcher() {
     <div className="bg-bg-elev border-b border-rule text-[0.68rem]">
       <div className="mx-auto w-full max-w-6xl px-6 py-1.5 flex items-center gap-2 flex-wrap">
         <span className="font-mono uppercase tracking-widest text-fg-dim mr-1">
-          <span className="text-warm">▸</span> demo · stage:
+          <span className="text-warm">▸</span> {mode === 'mock' ? 'static demo · changes are never saved' : 'demo stages'}
         </span>
         {STATES.map((s) => {
           const active = s === current;

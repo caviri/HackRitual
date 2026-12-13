@@ -5,34 +5,22 @@ import { useEffect, useState } from 'react';
 import { AsciiDivider } from '../components/ascii-divider';
 import { StatusBadge } from '../components/status-badge';
 import { LiveCountdown } from '../components/live-countdown';
-import { WinnerShowcase } from '../components/winner-showcase';
+import { WinnerShowcase, type Winner } from '../components/winner-showcase';
 import { DitheredImage } from '../components/dithered-image';
 import {
   api,
-  backendPresent,
+  STATIC_DEMO,
   type AnnouncementDTO,
-  type EventDTO,
+  type LeaderboardDTO,
   type ParticipantDTO,
   type PhaseDTO,
   type ProjectDTO,
   type TrackDTO,
 } from '../lib/api';
-import type { ImageVariant, ParticipantMock, PhaseMock, ProposalMock, TrackMock } from '../lib/mocks';
-import {
-  STATES,
-  type EventState,
-  type StageData,
-  getStageData,
-  parseStageFromUrl,
-} from '../lib/mocks';
-
-/**
- * Landing — state-aware via ?stage= URL param.
- *
- * Every section reads from the active StageData: hero copy, phase grid,
- * proposals, participants, tracks, countdown. The page tells five distinct
- * stories — and the stage switcher in the top bar flips between them.
- */
+import { STATES, type ImageVariant, type ParticipantMock, type PhaseMock, type StageData, type TrackMock } from '../lib/mocks';
+import { useEvent } from '../lib/use-stage';
+import { usePreset } from '../lib/use-preset';
+import { deadlineFor, displayInstant } from '../lib/time';
 
 const TITLE_ACCENT_CLASS: Record<StageData['hero']['titleAccent'], string> = {
   primary: 'text-primary',
@@ -88,8 +76,7 @@ interface LiveView {
   waitlistCount: number;
   tracks: TrackMock[];
   phases: PhaseMock[];
-  winners: ProposalMock[];
-  when: string | null;
+  winners: Winner[];
 }
 
 const TRACK_GLYPHS = ['◆', '◇', '▰', '✦', '▢'];
@@ -100,12 +87,11 @@ function fmtDay(iso: string): string {
 }
 
 function buildLiveView(
-  event: EventDTO | null,
   projects: ProjectDTO[],
   parts: ParticipantDTO[],
   tracksDto: TrackDTO[],
   phasesDto: PhaseDTO[],
-  board: { entries?: { participant: { id: string; display_name: string }; score: number }[] } | null,
+  board: LeaderboardDTO | null,
 ): LiveView {
   const trackName = (id: string | null) =>
     tracksDto.find((t) => t.id === id)?.name ?? '—';
@@ -125,7 +111,7 @@ function buildLiveView(
 
   const active = parts.filter((pa) => !pa.is_waiting);
   const waiting = parts.length - active.length;
-  const participants: ParticipantMock[] = parts.slice(0, 6).map((pa) => ({
+  const participants: ParticipantMock[] = active.slice(0, 6).map((pa) => ({
     handle: pa.display_name,
     kind: (pa.type === 'team' ? 'team' : pa.type === 'agent' ? 'agent' : 'human') as
       | 'human'
@@ -147,7 +133,7 @@ function buildLiveView(
     const start = ph.starts_at ? new Date(ph.starts_at).getTime() : null;
     const end = ph.ends_at ? new Date(ph.ends_at).getTime() : null;
     const status: PhaseMock['status'] =
-      end !== null && now > end
+      end !== null && now >= end
         ? 'completed'
         : start !== null && now >= start
           ? 'active'
@@ -164,25 +150,20 @@ function buildLiveView(
     };
   });
 
-  const winners: ProposalMock[] = (board?.entries ?? []).slice(0, 3).map((row, i) => {
-    const project = projects.find(
-      (p) => p.proposed_by_participant_id === row.participant.id,
-    );
+  const winners: Winner[] = (board?.entries ?? []).slice(0, 3).map((row) => {
+    const project = row.project;
+    const detail = project && projects.find((p) => p.id === project.id);
     return {
-      id: i + 1,
+      id: row.participant.id,
+      href: project ? `/project/?id=${project.id}` : undefined,
       title: project?.title ?? row.participant.display_name,
       track: trackName(project?.track_id ?? null),
-      blurb: (project?.description ?? '').split('\n')[0].slice(0, 140),
+      blurb: (detail?.description ?? '').split('\n')[0].slice(0, 140),
       proposer: row.participant.display_name,
-      rank: i + 1,
+      rank: row.rank,
       score: row.score,
     };
   });
-
-  const when =
-    event && event.start && event.end
-      ? `${fmtDay(event.start)} – ${fmtDay(event.end)}, ${new Date(event.end).getFullYear()}`
-      : null;
 
   return {
     proposals,
@@ -193,45 +174,58 @@ function buildLiveView(
     tracks,
     phases,
     winners,
-    when,
   };
 }
 
 export default function HomePage() {
-  const [data, setData] = useState<StageData>(getStageData('OPEN'));
+  const preset = usePreset();
+  const { event, stage: data, can, refresh } = useEvent();
   const [announcements, setAnnouncements] = useState<AnnouncementDTO[]>([]);
   const [liveView, setLiveView] = useState<LiveView | null>(null);
+  const { state, hero } = data;
+  const published = state === 'FINAL' || state === 'ARCHIVED';
 
   useEffect(() => {
-    setData(getStageData(parseStageFromUrl(window.location.search)));
+    if (STATIC_DEMO) return;
     void api.announcements().then(setAnnouncements);
-    void backendPresent().then(async (present) => {
-      if (!present) return;
-      const [event, projects, parts, tracksDto, phasesDto, board] = await Promise.all([
-        api.event(),
-        api.projects(),
-        api.participants(),
-        api.tracks(),
-        api.phases(),
-        api.leaderboard(),
-      ]);
-      setLiveView(buildLiveView(event, projects, parts, tracksDto, phasesDto, board));
-    });
   }, []);
 
-  const { state, hero } = data;
-  // Live content wins whenever a backend answered; the stage mocks only
-  // carry the copy (hero text, headings) and the backend-less demo.
-  const phases = liveView?.phases ?? data.phases;
-  const participants = liveView?.participants ?? data.participants;
-  const tracks = liveView?.tracks ?? data.tracks;
-  const winners = liveView
-    ? state === 'FINAL' || state === 'ARCHIVED'
-      ? liveView.winners
-      : []
-    : data.winners;
-  const proposalItems: ProposalItem[] = liveView
-    ? liveView.proposals
+  useEffect(() => {
+    if (!event?.id) {
+      setLiveView(null);
+      return;
+    }
+    let disposed = false;
+    void Promise.all([
+      api.projects(), api.participants(), api.tracks(), api.phases(),
+      published ? api.leaderboard(undefined, 3) : null,
+    ]).then(([projects, parts, tracks, phases, board]) => {
+      const finalBoard = board && (!board.event_id || board.event_id === event.id) &&
+        ['FINAL', 'ARCHIVED'].includes(board.event_state) ? board : null;
+      if (!disposed) setLiveView(buildLiveView(projects, parts, tracks, phases, finalBoard));
+    }).catch(() => {
+      if (!disposed) setLiveView(null);
+    });
+    return () => { disposed = true; };
+  }, [event, published]);
+
+  if (!STATIC_DEMO && !event) {
+    return (
+      <section className="mx-auto w-full max-w-6xl px-6 py-24">
+        <h1 className="font-display italic text-4xl mb-4">HackRitual</h1>
+        {event === undefined ? <p>Reading the event…</p> : (
+          <p role="alert">The event could not be loaded. <button className="btn" onClick={refresh}>Retry</button></p>
+        )}
+      </section>
+    );
+  }
+
+  const phases = STATIC_DEMO ? data.phases : liveView?.phases ?? [];
+  const participants = STATIC_DEMO ? data.participants : liveView?.participants ?? [];
+  const tracks = STATIC_DEMO ? data.tracks : liveView?.tracks ?? [];
+  const winners = STATIC_DEMO ? data.winners : published ? liveView?.winners : [];
+  const proposalItems: ProposalItem[] = !STATIC_DEMO
+    ? liveView?.proposals ?? []
     : data.proposals.map((p) => ({
         key: String(p.id),
         idLabel: String(p.id).padStart(3, '0'),
@@ -243,12 +237,24 @@ export default function HomePage() {
         rank: p.rank,
         score: p.score,
       }));
-  const participantCount = liveView?.participantCount ?? data.participantCount;
-  const waitlistCount = liveView?.waitlistCount ?? data.waitlistCount;
-  const whenLine = liveView?.when ?? 'May 14 – May 16, 2026';
-  const seeAll = liveView
-    ? { label: `see all ${liveView.projectTotal} →`, href: '/projects/' }
-    : data.proposalsSeeAll;
+  const participantCount = STATIC_DEMO ? data.participantCount : liveView?.participantCount ?? 0;
+  const waitlistCount = STATIC_DEMO ? data.waitlistCount : liveView?.waitlistCount ?? 0;
+  const whenLine = event ? `${displayInstant(event.start)} – ${displayInstant(event.end)}` : 'May 14 – May 16, 2026';
+  const seeAll = STATIC_DEMO
+    ? data.proposalsSeeAll
+    : { label: `see all ${liveView?.projectTotal ?? 0} →`, href: '/projects/' };
+  const cutoff = event && deadlineFor(event, 'submit');
+  const deadline = state === 'DRAFT' ? event?.start : can('submit') ? cutoff ?? event?.end : undefined;
+  const primary = !STATIC_DEMO && state === 'DRAFT' && !can('register')
+    ? { href: '/signin/', label: 'sign in' }
+    : !STATIC_DEMO && published
+      ? { href: '/leaderboard/', label: 'read the verdict' }
+      : hero.primaryCta;
+  const secondary = hero.secondaryCta.href === '/pages/rites/'
+    ? { href: STATIC_DEMO ? '/pages/?slug=rites' : '/pages/', label: 'read the event pages' }
+    : !STATIC_DEMO && state === 'ARCHIVED'
+      ? { href: '/submissions/', label: 'see all submissions' }
+      : hero.secondaryCta;
 
   const heroAccent = TITLE_ACCENT_CLASS[hero.titleAccent];
 
@@ -294,36 +300,45 @@ export default function HomePage() {
             </span>
           </h1>
 
+          {preset?.welcome && (
+            <p className="ritual mb-6 max-w-xl break-words text-lg leading-relaxed">{preset.welcome}</p>
+          )}
           <div className="space-y-3 font-mono text-[0.85rem] text-fg-muted mb-10">
             <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="text-fg-dim">when</span>
               <span className="text-fg">{whenLine}</span>
               <span className="text-fg-dim">/</span>
               <span className="text-fg-dim">where</span>
-              <span className="text-fg">a single container, anywhere</span>
+              <span className="text-fg break-words">{preset?.location ?? 'a single container, anywhere'}</span>
             </p>
             <StatusBadge state={state} />
-            {hero.countdown && (
+            {deadline && (
               <LiveCountdown
-                label={hero.countdown.label}
-                secondsAhead={hero.countdown.secondsAhead}
+                label={state === 'DRAFT' ? 'scheduled start in' : cutoff ? 'hand-ins close in' : 'scheduled end in'}
+                deadline={deadline}
                 tone={COUNTDOWN_TONE[hero.titleAccent]}
               />
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-4">
-            <Link href={hero.primaryCta.href} className="btn">
+            <Link href={primary.href} className="btn">
               <span aria-hidden>▸</span>
-              {hero.primaryCta.label}
+              {primary.label}
             </Link>
-            <Link href={hero.secondaryCta.href} className="btn btn-ghost">
-              {hero.secondaryCta.label}
-            </Link>
+            <a href={secondary.href} className="btn btn-ghost">
+              {secondary.label}
+            </a>
           </div>
 
           <p className="ritual mt-16 max-w-xl text-fg-muted text-[1.05rem] leading-relaxed">
-            {hero.epigraph}
+            {STATIC_DEMO ? hero.epigraph : {
+              DRAFT: can('register') ? 'The circle is being drawn. Petitions are open.' : 'Registration is closed. Existing keys still work.',
+              OPEN: can('submit') ? 'Save a draft, attach your evidence and seal the version you want judged.' : 'Submissions are closed.',
+              FROZEN: 'The forge has cooled. The judges are weighing the final versions.',
+              FINAL: 'The verdict is inscribed. The standings are final.',
+              ARCHIVED: 'The ritual is complete. The record is sealed.',
+            }[state]}
           </p>
         </div>
 
@@ -475,7 +490,7 @@ export default function HomePage() {
           <div>
             <div className="mb-4 flex items-baseline justify-between gap-4">
               <h2 className="font-display italic text-2xl text-fg">
-                {data.proposalsHeading}
+                {STATIC_DEMO ? data.proposalsHeading : 'latest proposals'}
               </h2>
               <Link
                 href={seeAll.href}
@@ -535,7 +550,7 @@ export default function HomePage() {
           <div>
             <div className="mb-4 flex items-baseline justify-between gap-4">
               <h2 className="font-display italic text-2xl text-fg">
-                {data.participantsHeading}
+                {STATIC_DEMO ? data.participantsHeading : 'the gathered'}
               </h2>
               <Link
                 href="/participants/"

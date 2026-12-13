@@ -149,7 +149,8 @@ class TestStaticSite:
             "style.css",
         } <= set(files)
         assert b"Leaderboard" in files["leaderboard.html"]
-        assert b"Ada" in files["leaderboard.html"]
+        assert b"Participant " in files["leaderboard.html"]
+        assert b">Ada<" not in files["leaderboard.html"]
         assert b"Powered by" in files["index.html"]
 
 
@@ -215,6 +216,33 @@ class TestPushExport:
 # Endpoints + worker handler
 # ============================================================================ #
 class TestPushEndpoints:
+    @pytest.mark.parametrize("mode", ["private", "full"])
+    async def test_nonpublic_bundles_are_download_only(self, client, monkeypatch, mode):
+        from unittest.mock import AsyncMock
+
+        from app.config import settings
+        from app.services import github_push, github_service
+
+        _set_event("FINAL")
+        admin = _admin_token()
+        monkeypatch.setattr(settings, "github_export_repo", "org/archive")
+        monkeypatch.setattr(settings, "github_token", "test-token-do-not-publish")
+        push = AsyncMock(return_value={})
+        monkeypatch.setattr(github_service, "push_export", push)
+        gen = await client.post(
+            "/api/admin/export", json={"redaction_mode": mode}, headers=_h(admin)
+        )
+        eid = gen.json()["export_id"]
+        response = await client.post(
+            f"/api/admin/export/{eid}/push-github", json={}, headers=_h(admin)
+        )
+        assert response.status_code == 409
+        assert github_push.get_status(eid) is None
+        # Also reject nonpublic jobs saved by a previous server version.
+        with pytest.raises(ValueError, match="public"):
+            await github_push.run_push({"export_id": eid, "redaction_mode": mode})
+        push.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_push_requires_config(self, client):
         _set_event("FINAL")

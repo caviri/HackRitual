@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -20,6 +20,7 @@ class Page(Base, TimestampMixin, AuditMixin):
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     event_id: Mapped[str] = mapped_column(String, nullable=False)
+    slug: Mapped[str] = mapped_column(String, nullable=False, default=lambda: uuid.uuid4().hex)
     title: Mapped[str] = mapped_column(String, nullable=False)
     content: Mapped[str] = mapped_column(String, nullable=False)
     visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
@@ -32,6 +33,7 @@ class Page(Base, TimestampMixin, AuditMixin):
     )
 
     __table_args__ = (
+        UniqueConstraint("slug", name="uq_pages_slug"),
         Index("ix_pages_event_id", "event_id"),
         Index("ix_pages_order", "order"),
         Index("ix_pages_visible", "visible"),

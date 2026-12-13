@@ -6,6 +6,7 @@ from app.models.agent import Agent
 from app.models.announcement import Announcement
 from app.models.application import Application
 from app.models.audit_log import AuditLog
+from app.models.award import Award, AwardVote
 from app.models.event import Event
 from app.models.file import File
 from app.models.metrics_daily import MetricsDaily
@@ -14,6 +15,7 @@ from app.models.participant import Participant
 from app.models.participant_member import ParticipantMember
 from app.models.phase import Phase
 from app.models.project import Project
+from app.models.receipt import Receipt
 from app.models.repository import RepoCommit, Repository
 from app.models.score import Score
 from app.models.session import Session
@@ -27,6 +29,8 @@ __all__ = [
     "Announcement",
     "Application",
     "AuditLog",
+    "Award",
+    "AwardVote",
     "Event",
     "File",
     "MetricsDaily",
@@ -35,6 +39,7 @@ __all__ = [
     "ParticipantMember",
     "Phase",
     "Project",
+    "Receipt",
     "RepoCommit",
     "Repository",
     "Score",

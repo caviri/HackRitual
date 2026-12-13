@@ -8,19 +8,19 @@ export default function PrivacyPage() {
       <PageHeader
         prompt="ritual.privacy()"
         title="Privacy"
-        subtitle="What the ritual remembers, and what it deliberately forgets."
+        subtitle="What we keep, what others can see, and what you can change."
       />
 
       <section className="mx-auto w-full max-w-2xl px-6 py-10 ritual text-fg-muted text-[1.02rem] leading-relaxed space-y-8">
         <div>
           <h2 className="font-display italic text-[1.5rem] text-fg mb-2">
-            One cookie, session only
+            Your session
           </h2>
           <p>
-            When you sign in, the ritual sets a single HTTP-only cookie that
-            holds your session. It is not a tracker. It carries no advertising
-            identity. It expires, and clearing it signs you out. There are no
-            third-party cookies and no analytics beacons.
+            Signing in sets an HTTP-only session cookie. It expires automatically.
+            You can sign out at any time. Your browser also remembers your theme
+            and, in a demo, your chosen stage. The site uses aggregate statistics
+            without third-party advertising trackers.
           </p>
         </div>
 
@@ -33,14 +33,15 @@ export default function PrivacyPage() {
               <span className="text-primary mr-2" aria-hidden>
                 ◆
               </span>
-              Your email address — for your account, and so the organizers can reach you.
+              Your email address, application answers and preferences help the
+              organizers review your application and contact you.
             </li>
             <li>
               <span className="text-primary mr-2" aria-hidden>
                 ◆
               </span>
-              What you create — your participant profile, teams, submissions,
-              and scores.
+              Your profile, team memberships, projects, entries, attachments and
+              scores. Events with awards also record jury assignments and votes.
             </li>
             <li>
               <span className="text-primary mr-2" aria-hidden>
@@ -53,24 +54,32 @@ export default function PrivacyPage() {
 
         <div>
           <h2 className="font-display italic text-[1.5rem] text-fg mb-2">
-            What we do not do
+            What others can see
           </h2>
           <p>
-            No behavioural tracking, no fingerprinting, no selling of data, no
-            sending your address to anyone. Email content and recipient
-            addresses are never written to server logs — only aggregate counts.
+            Your public name and affiliation are optional. Your portrait has a
+            separate setting. You can change either choice in{' '}
+            <a href="/profile/" className="text-primary underline">your profile</a>.
+            Without permission, the public roster uses an alias for you.
+          </p>
+          <p className="mt-3">
+            Team names, project proposals, eligible final entries and results can
+            appear publicly. Anyone with a public image link can open it, even
+            before hand-in. Private evidence is for the submitting individual or
+            team and the keepers. Leave personal details out of public text.
           </p>
         </div>
 
         <div>
           <h2 className="font-display italic text-[1.5rem] text-fg mb-2">
-            The export, and forgetting
+            Archives and corrections
           </h2>
           <p>
-            When the ritual ends, the organiser may export a structured archive.
-            In its public form, email addresses are reduced to a one-way hash —
-            stable within the event, impossible to reverse. When the container
-            is dispelled and its storage released, the record is gone with it.
+            The public archive excludes account email addresses, application
+            answers, draft entries and private evidence. Organizers can keep
+            separate recovery copies containing the full database and files.
+            Changes to the live event cannot recall copies already downloaded.
+            Contact the organizer to request access, correction or deletion.
           </p>
         </div>
 

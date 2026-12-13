@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { PageHeader } from '../../../components/page-header';
 import { useStage } from '../../../lib/use-stage';
 import { api, ApiError, backendPresent, type PhaseDTO } from '../../../lib/api';
+import { isoToLocal, localToIso } from '../../../lib/time';
 
 interface Row {
   key: string;
@@ -17,7 +18,7 @@ interface Row {
 function phaseStatus(p: PhaseDTO, now: Date): Row['status'] {
   const start = p.starts_at ? new Date(p.starts_at) : null;
   const end = p.ends_at ? new Date(p.ends_at) : null;
-  if (end && now > end) return 'completed';
+  if (end && now >= end) return 'completed';
   if (start && now >= start) return 'active';
   return 'upcoming';
 }
@@ -37,25 +38,6 @@ function formatRange(p: PhaseDTO): string {
   if (start) return `from ${day(start)} ${time(start)}`;
   if (end) return `until ${day(end)} ${time(end)}`;
   return 'unscheduled';
-}
-
-/** ISO string from the API → the local "YYYY-MM-DDTHH:mm" a datetime-local wants. */
-function isoToLocal(iso: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-    d.getHours(),
-  )}:${pad(d.getMinutes())}`;
-}
-
-/** datetime-local value → ISO for the API; empty field clears to null. */
-function localToIso(value: string): string | null {
-  if (!value) return null;
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return null;
-  return `${value}:00`;
 }
 
 function describeError(err: unknown, verb: string): string {
@@ -134,8 +116,8 @@ export default function AdminPhasesPage() {
       const updated = await api.updatePhase(p.id, {
         name: editName.trim(),
         description: editDescription.trim() || null,
-        starts_at: localToIso(editStartsAt),
-        ends_at: localToIso(editEndsAt),
+        starts_at: localToIso(editStartsAt, p.starts_at),
+        ends_at: localToIso(editEndsAt, p.ends_at),
       });
       setLivePhases((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
       setEditingId(null);
@@ -191,7 +173,7 @@ export default function AdminPhasesPage() {
       <PageHeader
         prompt="ritual.admin.phases()"
         title="Phases"
-        subtitle="The sub-phases inside OPEN. Their starts and ends, and the page each one links to."
+        subtitle="Set local start and end times here. Assign phases to activities in the admin overview."
         chip={`${rows.length} scheduled`}
       />
       <section className="mx-auto w-full max-w-4xl px-6 py-10 space-y-4">

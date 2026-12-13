@@ -3,7 +3,9 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
-import { useStage } from '../../lib/use-stage';
+import { useEvent } from '../../lib/use-stage';
+import { ActionNotice } from '../../components/event-form';
+import { displayInstant } from '../../lib/time';
 import {
   api,
   backendPresent,
@@ -37,7 +39,7 @@ interface Row {
 }
 
 export default function SubmissionsPage() {
-  const data = useStage();
+  const { stage: data, can } = useEvent();
   const [live, setLive] = useState<boolean | null>(null);
   const [real, setReal] = useState<{
     subs: SubmissionDTO[];
@@ -77,7 +79,7 @@ export default function SubmissionsPage() {
           team: participant?.display_name ?? s.participant_id.slice(0, 6),
           status: s.status,
           result: s.result ?? undefined,
-          modifiedAt: s.modified_at.slice(0, 16).replace('T', ' '),
+          modifiedAt: displayInstant(s.modified_at),
         };
       })
     : data.submissions.map((s) => ({
@@ -94,9 +96,9 @@ export default function SubmissionsPage() {
 
   const subtitle = {
     DRAFT: 'No submissions yet. They appear once the forge opens.',
-    OPEN: "Every version of every team's work. One row per (project, team, version).",
+    OPEN: 'Only versions sealed as final enter the standings.',
     FROZEN: 'Sealed. Each final version is what the judges will see.',
-    FINAL: 'The submissions that were scored, with their final marks.',
+    FINAL: 'The judges have finished. See the leaderboard for the final marks.',
     ARCHIVED: 'The submissions of record. Preserved verbatim in the export bundle.',
   }[data.state];
 
@@ -110,10 +112,13 @@ export default function SubmissionsPage() {
       />
 
       <section className="mx-auto w-full max-w-6xl px-6 py-10">
-        <div className="flex justify-end mb-6">
-          <Link href="/submissions/new/" className="btn">
-            ◆ offer a submission
-          </Link>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+          <ActionNotice action="submit" />
+          {can('submit') && (
+            <Link href="/submissions/new/" className="btn">
+              ◆ start a draft
+            </Link>
+          )}
         </div>
         {rows.length === 0 ? (
           <div className="ascii-frame p-10 text-center">

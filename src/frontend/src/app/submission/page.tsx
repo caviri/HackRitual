@@ -3,6 +3,9 @@
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
+import { ActionNotice, FormError, formError, memberships } from '../../components/event-form';
+import { useEvent } from '../../lib/use-stage';
+import { displayInstant } from '../../lib/time';
 import {
   api,
   ApiError,
@@ -28,12 +31,13 @@ const STATUS_TONE: Record<SubmissionStatus, string> = {
 };
 
 const STATUS_PHRASE: Record<SubmissionStatus, string> = {
-  draft: 'a draft — still editable',
+  draft: 'draft · only sealed versions enter the standings',
   final: 'sealed — eligible for scoring',
   withdrawn: 'withdrawn — out of the running',
 };
 
 export default function SubmissionByQueryPage() {
+  const { can, refresh } = useEvent();
   const [id, setId] = useState<string | null>(null);
   const [sub, setSub] = useState<SubmissionDTO | null | undefined>(undefined);
   const [project, setProject] = useState<ProjectDTO | null>(null);
@@ -48,12 +52,20 @@ export default function SubmissionByQueryPage() {
   const [error, setError] = useState<string | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
 
-  // Plates & evidence — attachments listed publicly by metadata; the bytes
-  // stream through the gated download URL (owner/admin only).
+  // Only owners and keepers can list evidence. Processed plates also have public URLs.
   const [files, setFiles] = useState<SubmissionFileDTO[]>([]);
   const [effect, setEffect] = useState<ImageEffect>('dither');
   const [uploading, setUploading] = useState(false);
   const [plateError, setPlateError] = useState<string | null>(null);
+
+  async function loadFiles(sid: string) {
+    setPlateError(null);
+    try {
+      setFiles(await api.submissionFiles(sid));
+    } catch {
+      setPlateError('Could not check attachments. Refresh the list before uploading again.');
+    }
+  }
 
   useEffect(() => {
     const u = new URL(window.location.href);
@@ -74,7 +86,9 @@ export default function SubmissionByQueryPage() {
         setTitle(submission.title ?? '');
         setDescription(submission.description ?? '');
         setResult(submission.result ?? '');
-        void api.submissionFiles(sid).then(setFiles);
+        if (myInfo?.role === 'admin' || memberships(myInfo).some((p) => p.id === submission.participant_id)) {
+          void loadFiles(sid);
+        }
         if (submission.project_id) {
           void api.project(submission.project_id).then(setProject);
         }
@@ -110,85 +124,86 @@ export default function SubmissionByQueryPage() {
     );
   }
 
-  const isOwner = !!me?.participant && me.participant.id === sub.participant_id;
-  const isFinal = sub.status === 'final';
-  const canEdit = isOwner && !isFinal;
+  const participant = memberships(me).find((p) => p.id === sub.participant_id);
+  const isOwner = !!participant;
+  const ownDraft = isOwner && sub.status === 'draft';
+  const canEdit = ownDraft && can('submit');
+  const locked = busy || uploading;
+  const edits = {
+    title: title !== (sub.title ?? '') ? title : undefined,
+    description: description !== (sub.description ?? '') ? description : undefined,
+    result: result !== (sub.result ?? '') ? result : undefined,
+  };
+  const dirty = Object.values(edits).some((value) => value !== undefined);
 
-  async function save() {
+  async function save(status?: 'final' | 'withdrawn') {
+    if (!isOwner || !sub || locked || !can('submit')) return;
+    if (status === 'final' && !confirm('Save the current text and seal this version as final?')) return;
+    if (status === 'withdrawn' && !confirm('Withdraw this version from the standings?')) return;
+    if (!can('submit')) return;
     setBusy(true);
     setError(null);
     setFlash(null);
     try {
-      const updated = await api.updateSubmission(sub!.id, {
-        title: title || undefined,
-        description: description || undefined,
-        result: result || undefined,
-      });
+      // Save and seal atomically. Omit untouched fields, including nulls, so
+      // a teammate's intervening edit is not overwritten by a stale form.
+      const updated = await api.updateSubmission(sub.id,
+        status === 'withdrawn' ? { status } : { ...edits, status },
+      );
+      if (updated?.id !== sub.id || updated.status !== (status ?? sub.status)) {
+        throw new Error('Invalid submission receipt');
+      }
       setSub(updated);
-      setFlash('saved.');
+      setTitle(updated.title ?? '');
+      setDescription(updated.description ?? '');
+      setResult(updated.result ?? '');
+      setFlash(status ? `Version ${updated.version} is ${status}.` : 'Draft saved.');
+      if (status === 'final') void api.listScores(sub.id).then(setScores);
+      else setScores([]);
     } catch (e) {
-      setError(e instanceof ApiError ? e.body || `save failed (${e.status})` : String(e));
+      setError(formError(e));
+      void refresh();
     } finally {
       setBusy(false);
     }
   }
 
-  async function uploadPlate(file: File) {
-    if (!sub) return;
+  async function uploadAttachment(file: File, access: 'public' | 'private') {
+    if (!sub || !canEdit || locked || !can('submit')) return;
     setUploading(true);
     setPlateError(null);
     try {
-      await api.uploadImage(file, sub.id, sub.participant_id, effect);
-      setFiles(await api.submissionFiles(sub.id));
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        setPlateError('the forge is not open — plates land while the event is OPEN.');
-      } else {
-        setPlateError(
-          e instanceof ApiError ? e.body || `upload failed (${e.status})` : String(e),
-        );
+      const receipt = access === 'public'
+        ? await api.uploadImage(file, sub.id, sub.participant_id, effect)
+        : await api.uploadEvidence(sub.id, file);
+      if (!receipt?.id || receipt.submission_id !== sub.id) throw new Error('Missing receipt');
+      const list = await api.submissionFiles(sub.id);
+      setFiles(list);
+      if (!list.some((f) => f.id === receipt.id && f.is_public === (access === 'public'))) {
+        throw new Error('Missing attachment');
       }
+    } catch (e) {
+      setPlateError(e instanceof ApiError && e.detail ? e.detail : 'Upload could not be confirmed. Check the files before retrying.');
+      void refresh();
     } finally {
       setUploading(false);
     }
   }
 
   async function removePlate(f: SubmissionFileDTO) {
-    if (!sub) return;
+    if (!sub || !canEdit || locked || !can('submit')) return;
     if (!confirm(`Remove "${f.filename}" from this submission?`)) return;
+    if (!can('submit')) return;
     setUploading(true);
     setPlateError(null);
     try {
       await api.deleteSubmissionFile(sub.id, f.id);
       setFiles((prev) => prev.filter((x) => x.id !== f.id));
     } catch (e) {
-      setPlateError(
-        e instanceof ApiError ? e.body || `remove failed (${e.status})` : String(e),
-      );
+      setPlateError(formError(e));
+      void refresh();
     } finally {
       setUploading(false);
-    }
-  }
-
-  async function transition(to: SubmissionStatus) {
-    if (!sub) return;
-    const verb = { final: 'seal as final', withdrawn: 'withdraw', draft: 'reopen as draft' }[to];
-    if (!confirm(`${verb}? This may be irreversible.`)) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const updated = await api.updateSubmission(sub.id, { status: to });
-      setSub(updated);
-      setFlash(`now ${to}.`);
-      if (to === 'final') {
-        void api.listScores(sub.id).then(setScores);
-      } else {
-        setScores([]);
-      }
-    } catch (e) {
-      setError(e instanceof ApiError ? e.body : String(e));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -206,9 +221,12 @@ export default function SubmissionByQueryPage() {
       <section className="mx-auto w-full max-w-5xl px-6 py-12 grid gap-10 lg:grid-cols-[1.6fr_1fr]">
         {/* MAIN — form or readonly */}
         <div className="space-y-6">
+          {isOwner && <ActionNotice action="submit" />}
+          <FormError message={error} />
+          {flash && !dirty && <p role="status" className="font-mono text-[0.78rem] text-primary">◆ {flash}</p>}
           {!isOwner && (
             <p className="ascii-frame px-4 py-3 font-mono text-[0.78rem] text-fg-muted">
-              ▒ viewing in read-only mode — sign in as the submitting participant to edit.
+              ▒ viewing in read-only mode.
             </p>
           )}
 
@@ -217,7 +235,7 @@ export default function SubmissionByQueryPage() {
               the submission
             </p>
 
-            {canEdit ? (
+            {ownDraft ? (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -231,6 +249,7 @@ export default function SubmissionByQueryPage() {
                   </span>
                   <input
                     type="text"
+                    readOnly={!canEdit || locked}
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder={project?.title ?? 'a name for this version'}
@@ -244,6 +263,7 @@ export default function SubmissionByQueryPage() {
                   </span>
                   <textarea
                     rows={5}
+                    readOnly={!canEdit || locked}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="what's in this version, what changed, what to look at first"
@@ -257,6 +277,7 @@ export default function SubmissionByQueryPage() {
                   </span>
                   <input
                     type="text"
+                    readOnly={!canEdit || locked}
                     value={result}
                     onChange={(e) => setResult(e.target.value)}
                     placeholder="https://… (repo, demo, paper) or short reference"
@@ -267,17 +288,13 @@ export default function SubmissionByQueryPage() {
                   </p>
                 </label>
 
-                {error && (
-                  <p className="ascii-frame !border-danger px-3 py-2 font-mono text-[0.78rem] text-danger">
-                    ✕ {error}
+                {dirty && (
+                  <p className="font-mono text-[0.78rem] text-warm">
+                    Unsaved changes. {canEdit ? 'Sealing will include them.' : 'Copy your text before leaving this page.'}
                   </p>
                 )}
-                {flash && (
-                  <p className="font-mono text-[0.78rem] text-primary">◆ {flash}</p>
-                )}
-
                 <div className="flex items-center gap-3 pt-2">
-                  <button type="submit" disabled={busy} className="btn">
+                  <button type="submit" disabled={!canEdit || locked || !dirty} className="btn">
                     {busy ? 'saving…' : 'save changes'}
                   </button>
                 </div>
@@ -317,16 +334,15 @@ export default function SubmissionByQueryPage() {
           </article>
 
           {/* plates & evidence */}
-          {(files.length > 0 || canEdit) && (
+          {(files.length > 0 || canEdit || plateError) && (
             <article className="ascii-frame p-6">
               <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-4">
                 plates &amp; evidence · {files.length}
               </p>
 
-              {files.length === 0 ? (
+              {files.length === 0 && !plateError ? (
                 <p className="ritual text-fg-muted text-[0.95rem] mb-4">
-                  Nothing attached yet. The scorer weighs completeness — a
-                  plate or a report strengthens the verdict.
+                  No attachments yet.
                 </p>
               ) : (
                 <ul className="grid gap-3 sm:grid-cols-2 mb-4">
@@ -359,13 +375,14 @@ export default function SubmissionByQueryPage() {
                               </p>
                             )}
                             <p className="font-mono text-[0.66rem] uppercase tracking-wider text-fg-dim">
-                              {f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} kb
+                              {f.is_public ? 'public image' : 'private'} · {f.mime_type} · {(f.size_bytes / 1024).toFixed(1)} kb
                             </p>
                           </div>
                           {canEdit && (
                             <button
                               type="button"
-                              disabled={uploading}
+                              disabled={locked}
+                              aria-label={`Remove ${f.filename}`}
                               onClick={() => void removePlate(f)}
                               className="font-mono text-[0.72rem] text-danger hover:underline shrink-0"
                             >
@@ -381,6 +398,29 @@ export default function SubmissionByQueryPage() {
 
               {canEdit && (
                 <div className="pt-4 border-t border-rule space-y-3">
+                  <p className="font-mono text-[0.78rem] text-fg">Private evidence</p>
+                  <p className="text-sm text-fg-muted" id="evidence-info">
+                    Only the submitting team or individual and keepers can download the original.
+                    Attach text, Markdown, CSV, JSON, a PDF, a ZIP or an image up to 10 MB.
+                  </p>
+                  <input
+                    type="file"
+                    aria-label="Attach private evidence"
+                    aria-describedby="evidence-info"
+                    accept=".txt,.md,.csv,.json,.pdf,.zip,.png,.jpg,.jpeg,.webp,.gif"
+                    disabled={locked}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) void uploadAttachment(file, 'private');
+                      e.target.value = '';
+                    }}
+                    className="block w-full font-mono text-[0.78rem] text-fg-muted file:btn file:btn-ghost file:mr-4 file:font-mono file:text-[0.72rem] file:uppercase file:tracking-widest"
+                  />
+                  <p className="border-t border-rule pt-4 font-mono text-[0.78rem] text-fg">Public image</p>
+                  <p className="text-sm text-fg-muted" id="plate-info">
+                    Anyone with the link can see the processed image immediately, even on a draft.
+                    Choose a PNG, JPEG, WebP or GIF up to 6 MB.
+                  </p>
                   <div className="flex flex-wrap items-center gap-2 font-mono text-[0.72rem] uppercase tracking-widest">
                     <span className="text-fg-dim">effect</span>
                     {(['dither', 'halftone', 'none'] as ImageEffect[]).map((fx) => (
@@ -400,28 +440,29 @@ export default function SubmissionByQueryPage() {
                   </div>
                   <input
                     type="file"
+                    aria-label="Attach a public image"
+                    aria-describedby="plate-info"
                     accept="image/png,image/jpeg,image/webp,image/gif"
-                    disabled={uploading}
+                    disabled={locked}
                     onChange={(e) => {
                       const f = e.target.files?.[0];
-                      if (f) void uploadPlate(f);
+                      if (f) void uploadAttachment(f, 'public');
                       e.target.value = '';
                     }}
-                    className="font-mono text-[0.78rem] text-fg-muted file:btn file:btn-ghost file:mr-4 file:font-mono file:text-[0.72rem] file:uppercase file:tracking-widest"
+                    className="block w-full font-mono text-[0.78rem] text-fg-muted file:btn file:btn-ghost file:mr-4 file:font-mono file:text-[0.72rem] file:uppercase file:tracking-widest"
                   />
                   {uploading && (
-                    <p className="font-mono text-[0.72rem] text-warm">▸ forging the plate…</p>
+                    <p role="status" className="font-mono text-[0.72rem] text-warm">Updating attachments…</p>
                   )}
-                  <p className="font-mono text-[0.7rem] text-fg-dim">
-                    ▒ images are re-struck server-side (max 6 mb) and count
-                    toward the completeness score
-                  </p>
                 </div>
               )}
 
               {plateError && (
-                <p className="ascii-frame !border-danger px-3 py-2 mt-3 font-mono text-[0.78rem] text-danger">
-                  ✕ {plateError}
+                <p role="alert" className="ascii-frame !border-danger px-3 py-2 mt-3 font-mono text-[0.78rem] text-danger">
+                  ✕ {plateError}{' '}
+                  <button type="button" disabled={locked} className="underline" onClick={() => void loadFiles(sub.id)}>
+                    Refresh files
+                  </button>
                 </p>
               )}
             </article>
@@ -507,27 +548,27 @@ export default function SubmissionByQueryPage() {
                   href={`/participant/?id=${sub.participant_id}`}
                   className="text-fg hover:text-primary"
                 >
-                  {sub.participant_id.slice(0, 8)}…
+                  {participant?.display_name ?? sub.participant_id.slice(0, 8)}
                 </Link>
               </li>
               <li>
                 <span className="text-fg-dim">modified </span>
                 <span className="text-fg-muted tabular-nums">
-                  {sub.modified_at.replace('T', ' ').slice(0, 16)}
+                  {displayInstant(sub.modified_at)}
                 </span>
               </li>
             </ul>
           </div>
 
           {/* state machine */}
-          {isOwner && (
+          {isOwner && can('submit') && (
             <div className="ascii-frame p-5">
               <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-3">
                 state machine
               </p>
               <p className="ritual text-fg-muted text-[0.95rem] mb-4">
                 {sub.status === 'draft' &&
-                  'Seal when ready. Judges only see final versions.'}
+                  'Seal the current draft when ready. Only sealed versions enter the standings.'}
                 {sub.status === 'final' &&
                   'Sealed. Withdraw it if you want to pull it back out of the running.'}
                 {sub.status === 'withdrawn' &&
@@ -537,8 +578,8 @@ export default function SubmissionByQueryPage() {
                 {sub.status === 'draft' && (
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => transition('final')}
+                    disabled={locked}
+                    onClick={() => save('final')}
                     className="btn justify-center"
                   >
                     ◆ seal as final
@@ -547,8 +588,8 @@ export default function SubmissionByQueryPage() {
                 {sub.status === 'final' && (
                   <button
                     type="button"
-                    disabled={busy}
-                    onClick={() => transition('withdrawn')}
+                    disabled={locked}
+                    onClick={() => save('withdrawn')}
                     className="btn btn-ghost justify-center !border-danger !text-danger"
                   >
                     ✕ withdraw
@@ -556,7 +597,7 @@ export default function SubmissionByQueryPage() {
                 )}
                 {sub.status === 'withdrawn' && (
                   <p className="font-mono text-[0.72rem] text-fg-dim">
-                    a new version can be started from the project page
+                    <Link href="/submissions/new/" className="underline">start a new draft</Link>
                   </p>
                 )}
               </div>

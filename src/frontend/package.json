@@ -11,7 +11,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test:screenshots": "playwright test"
+    "test:screenshots": "playwright test screenshots.spec.ts",
+    "test:live-event": "playwright test live-event.spec.ts access-keys.spec.ts application-form.spec.ts awards.spec.ts backups.spec.ts"
   },
   "dependencies": {
     "next": "14.2.18",

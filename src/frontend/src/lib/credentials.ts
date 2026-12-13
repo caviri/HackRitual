@@ -5,22 +5,29 @@
  * never sends email.
  */
 
+import type { PublicPreset } from './use-preset';
+
+type MessageCopy = Pick<PublicPreset, 'credential_subject' | 'credential_intro'>;
+
 export interface CredentialMessageInput {
   name: string;
   password: string;
   eventTitle: string;
+  preset?: MessageCopy | null;
 }
 
-export function credentialSubject(eventTitle: string): string {
-  return `Your access key for ${eventTitle}`;
+export function credentialSubject(eventTitle: string, preset?: MessageCopy | null): string {
+  const subject = preset?.credential_subject ?? 'Your access key for {event}';
+  return subject.replaceAll('{event}', () => eventTitle).replace(/[\r\n]+/g, ' ');
 }
 
-export function credentialBody({ name, password, eventTitle }: CredentialMessageInput): string {
+export function credentialBody({ name, password, eventTitle, preset }: CredentialMessageInput): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const intro = preset?.credential_intro ?? "You're in — your application to {event} has been approved.";
   return [
     `Hi ${name},`,
     '',
-    `You're in — your application to ${eventTitle} has been approved.`,
+    intro.replaceAll('{event}', () => eventTitle),
     '',
     `Your personal access key is:`,
     '',
@@ -36,7 +43,7 @@ export function credentialBody({ name, password, eventTitle }: CredentialMessage
 }
 
 export function credentialMailto(email: string, input: CredentialMessageInput): string {
-  const subject = encodeURIComponent(credentialSubject(input.eventTitle));
+  const subject = encodeURIComponent(credentialSubject(input.eventTitle, input.preset));
   const body = encodeURIComponent(credentialBody(input));
   return `mailto:${encodeURIComponent(email)}?subject=${subject}&body=${body}`;
 }

@@ -14,9 +14,7 @@ Contrast with the full export.zip bundle:
 from __future__ import annotations
 
 import base64
-import json
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -25,14 +23,23 @@ from app.config import settings
 from app.models.event import Event
 from app.models.page import Page
 from app.models.participant import Participant
-from app.models.participant_member import ParticipantMember
 from app.models.phase import Phase
 from app.models.project import Project
 from app.models.repository import RepoCommit, Repository
 from app.models.score import Score
 from app.models.submission import Submission
 from app.models.track import Track
-from app.models.user import User
+from app.services.awards import public_awards
+from app.services.event import load_config
+from app.services.leaderboard import build_leaderboard
+from app.services.publication import (
+    PublicProfiles,
+    public_breakdown,
+    public_finals,
+    public_participants,
+    visible_projects,
+)
+from app.utils.files import is_public_image, storage_path
 
 # Cap an individual portrait at ~30 KB so a malicious upload can't bloat the
 # showcase. Dithered PNGs are typically 2–8 KB, so this is generous.
@@ -43,33 +50,12 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
 
-def _portrait_data_uri_for_participant(
-    participant: Participant,
-    db: Session,
-) -> str | None:
-    """Resolve participant → user → portrait_path → base64 data URI.
-
-    Only humans currently have portraits. Agents have api keys; teams have
-    multiple members — picking one as the team's "face" is a v2 decision.
-    """
-    if participant.type != "human":
-        return None
-    member = (
-        db.query(ParticipantMember)
-        .filter(ParticipantMember.participant_id == participant.id)
-        .filter(ParticipantMember.user_id.isnot(None))
-        .first()
-    )
-    if not member or not member.user_id:
-        return None
-    user = db.get(User, member.user_id)
-    if not user or not user.portrait_path:
-        return None
-    path = Path(settings.upload_dir) / user.portrait_path
-    if not path.exists():
+def _portrait_data_uri(path: str | None) -> str | None:
+    if not path or not is_public_image(path):
         return None
     try:
-        data = path.read_bytes()
+        with storage_path(settings.upload_dir, path).open("rb") as source:
+            data = source.read(_PORTRAIT_MAX_BYTES + 1)
     except OSError:
         return None
     if len(data) > _PORTRAIT_MAX_BYTES:
@@ -78,24 +64,9 @@ def _portrait_data_uri_for_participant(
 
 
 def _score_to_dict(s: Score) -> dict[str, Any]:
-    breakdown: dict[str, float] = {}
-    notes = None
-    if s.breakdown_json:
-        try:
-            loaded = json.loads(s.breakdown_json)
-            if isinstance(loaded, dict):
-                breakdown = {
-                    k: float(v)
-                    for k, v in loaded.items()
-                    if k != "_notes" and isinstance(v, (int, float))
-                }
-                notes = loaded.get("_notes")
-        except Exception:
-            pass
     return {
         "value": float(s.score_value) if s.score_value is not None else None,
-        "breakdown": breakdown,
-        "notes": notes,
+        "breakdown": public_breakdown(s),
         "scored_at": _iso(s.scored_at),
     }
 
@@ -137,68 +108,42 @@ def build_showcase(db: Session) -> dict[str, Any]:
     # ── content pages (only visible ones) ──
     page_rows = (
         db.query(Page)
-        .filter(Page.visible.is_(True))
+        .filter(Page.visible.is_(True), Page.event_id == settings.event_id)
         .order_by(Page.order, Page.created_at)
         .all()
     )
     pages = [
-        {"title": p.title, "content": p.content, "order": p.order} for p in page_rows
+        {"slug": p.slug, "title": p.title, "content": p.content, "order": p.order}
+        for p in page_rows
     ]
 
     # ── participants (no waitlisted, no inactive; display_name only) ──
-    participant_rows = (
-        db.query(Participant)
-        .filter(
-            Participant.is_waiting.is_(False),
-            Participant.status == "active",
-        )
-        .order_by(Participant.created_at)
-        .all()
-    )
-    part_by_id = {p.id: p for p in participant_rows}
+    profiles = PublicProfiles(db)
+    participant_rows = public_participants(db).order_by(Participant.created_at).all()
+    part_by_id = {p.id: profiles.participant(p) for p in participant_rows}
     participants = [
         {
-            "id": p.id,
-            "display_name": p.display_name,
-            "type": p.type,
-            "affiliation": p.affiliation,
-            # base64 data URI of the dithered PNG, or None if no portrait
-            # uploaded. ~2–8 KB per portrait in practice.
-            "portrait": _portrait_data_uri_for_participant(p, db),
+            **part_by_id[p.id].model_dump(include={"id", "display_name", "type", "affiliation"}),
+            "portrait": _portrait_data_uri(profiles.portrait(p)),
         }
         for p in participant_rows
     ]
 
     # ── projects (approved + final/archived states; rejected excluded) ──
-    project_rows = (
-        db.query(Project)
-        .filter(Project.status != "rejected")
-        .order_by(Project.created_at)
-        .all()
-    )
+    project_rows = visible_projects(db).order_by(Project.created_at).all()
 
-    # Latest scored submission per project → score for the headline
-    project_score: dict[str, dict[str, Any] | None] = {}
-    for proj in project_rows:
-        latest_final = (
-            db.query(Submission)
-            .filter(Submission.project_id == proj.id, Submission.status == "final")
-            .order_by(Submission.version.desc())
-            .first()
-        )
-        if latest_final is None:
-            project_score[proj.id] = None
-            continue
-        sc = (
-            db.query(Score)
-            .filter(Score.submission_id == latest_final.id)
-            .order_by(Score.scored_at.desc().nullslast())
-            .first()
-        )
-        project_score[proj.id] = _score_to_dict(sc) if sc else None
+    mode = load_config(event)["leaderboard_mode"] if event else "best"
+    standings = build_leaderboard(db, settings.event_id, mode=mode, limit=None)
+    # A project can have offerings from several participants. Show its highest
+    # ranked entrant and preserve the event's tie-break order for the podium.
+    project_score = {}
+    for row in standings:
+        project_score.setdefault(row.project.id, _score_to_dict(row.verdict))
 
     # Repos + recent commits per project
-    repo_rows = db.query(Repository).all()
+    repo_rows = (
+        db.query(Repository).filter(Repository.project_id.in_(p.id for p in project_rows)).all()
+    )
     repos_by_project: dict[str, list[dict[str, Any]]] = {}
     for r in repo_rows:
         commits = (
@@ -222,10 +167,6 @@ def build_showcase(db: Session) -> dict[str, Any]:
                     {
                         "sha": c.sha[:12],
                         "branch": c.branch,
-                        "message": (c.message or "").split("\n", 1)[0][:160],
-                        "author_name": c.author_name,
-                        "author_login": c.author_login,
-                        "author_profile_url": c.author_profile_url,
                         "committed_at": _iso(c.committed_at),
                     }
                     for c in commits
@@ -235,12 +176,7 @@ def build_showcase(db: Session) -> dict[str, Any]:
 
     # Submissions per project (final only, in the showcase view)
     subs_by_project: dict[str, list[dict[str, Any]]] = {}
-    for s in (
-        db.query(Submission)
-        .filter(Submission.status == "final")
-        .order_by(Submission.version)
-        .all()
-    ):
+    for s in public_finals(db).order_by(Submission.version).all():
         subs_by_project.setdefault(s.project_id, []).append(
             {
                 "version": s.version,
@@ -273,9 +209,8 @@ def build_showcase(db: Session) -> dict[str, Any]:
         )
 
     # ── ranked winners — top 3 by headline score ──
-    scored = [p for p in projects if p["score"] and p["score"].get("value") is not None]
-    scored.sort(key=lambda p: p["score"]["value"], reverse=True)
-    winners = scored[:3]
+    projects_by_id = {p["id"]: p for p in projects}
+    winners = [projects_by_id[pid] for pid in list(project_score)[:3]]
 
     return {
         "schema": "hackritual.showcase.v1",
@@ -295,9 +230,7 @@ def build_showcase(db: Session) -> dict[str, Any]:
             "teams": sum(1 for p in participants if p["type"] == "team"),
             "projects": len(projects),
             "approved": sum(1 for p in projects if p["status"] == "approved"),
-            "final_submissions": sum(
-                len(p["submissions"]) for p in projects
-            ),
+            "final_submissions": sum(len(p["submissions"]) for p in projects),
             "linked_repos": sum(len(rs) for rs in repos_by_project.values()),
             "portraits": sum(1 for p in participants if p.get("portrait")),
         },
@@ -305,6 +238,11 @@ def build_showcase(db: Session) -> dict[str, Any]:
         "phases": phases,
         "pages": pages,
         "winners": winners,
+        "awards": [
+            category.model_dump()
+            for category in public_awards(db).categories
+            if category.state == "published"
+        ],
         "projects": projects,
         "participants": participants,
     }

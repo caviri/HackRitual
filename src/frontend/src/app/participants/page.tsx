@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
 import { DitheredImage } from '../../components/dithered-image';
 import { useStage } from '../../lib/use-stage';
-import { api, backendPresent, type ParticipantDTO } from '../../lib/api';
+import { api, STATIC_DEMO, type ParticipantDTO } from '../../lib/api';
 import type { ParticipantMock } from '../../lib/mocks';
 
 type Filter = 'all' | 'human' | 'agent' | 'team';
@@ -35,21 +35,23 @@ interface PRow {
 export default function ParticipantsPage() {
   const data = useStage();
   const [filter, setFilter] = useState<Filter>('all');
-  const [live, setLive] = useState<boolean | null>(null);
+  const [query, setQuery] = useState('');
+  const [total, setTotal] = useState<number>();
+  const [failed, setFailed] = useState(false);
   const [real, setReal] = useState<ParticipantDTO[]>([]);
 
-  useEffect(() => {
-    void backendPresent().then(async (ok) => {
-      if (ok) setReal(await api.participants());
-      setLive(ok);
-    });
-  }, []);
-
-  // live !== false → API data (even when empty); mocks only when backend absent
-  const useLive = live !== false;
+  function load() {
+    if (STATIC_DEMO) return;
+    setFailed(false);
+    void api.roster().then((page) => {
+      setReal(page.participants);
+      setTotal(page.total);
+    }).catch(() => setFailed(true));
+  }
+  useEffect(load, []);
 
   // Build display rows
-  const rows: PRow[] = useLive
+  const rows: PRow[] = !STATIC_DEMO
     ? real.map((p) => ({
         key: p.id,
         href: `/participant/?id=${p.id}`,
@@ -75,13 +77,16 @@ export default function ParticipantsPage() {
         imageSeed: p.handle,
       }));
 
-  const confirmed = rows.filter((r) => !r.waitlist);
-  const waitlist = rows.filter((r) => r.waitlist);
-  const visible = filter === 'all' ? confirmed : confirmed.filter((r) => r.kind === filter);
+  const needle = query.trim().toLowerCase();
+  const matched = rows.filter((r) =>
+    (filter === 'all' || r.kind === filter) &&
+    `${r.displayName} ${r.meta}`.toLowerCase().includes(needle),
+  );
+  const waitlist = matched.filter((r) => r.waitlist);
+  const visible = matched.filter((r) => !r.waitlist);
 
-  const totalLabel = useLive
-    ? `${confirmed.length} in · ${waitlist.length} wait · live`
-    : `${data.participantCount} in · ${data.waitlistCount} wait`;
+  const totalLabel = STATIC_DEMO ? `${data.participantCount} in · ${data.waitlistCount} wait`
+    : total === undefined ? undefined : `${matched.length} of ${total} participants`;
 
   const subtitle = {
     DRAFT: 'No one has stepped into the circle yet. The waitlist holds those who arrived early.',
@@ -101,12 +106,19 @@ export default function ParticipantsPage() {
       />
 
       <section className="mx-auto w-full max-w-6xl px-6 py-10">
-        {/* filter chips */}
+        <label className="block font-mono text-[0.78rem] text-fg-muted mb-5">
+          Search name or affiliation
+          <input
+            className="mt-2 block w-full max-w-md bg-bg-elev border border-rule px-3 py-2 text-fg"
+            type="search" value={query} onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
         <div className="flex flex-wrap gap-2 mb-10 font-mono text-[0.72rem] uppercase tracking-widest">
           {(['all', 'human', 'agent', 'team'] as Filter[]).map((f) => (
             <button
               key={f}
               type="button"
+              aria-pressed={filter === f}
               onClick={() => setFilter(f)}
               className={`border px-3 py-1.5 transition-colors ${
                 filter === f
@@ -120,7 +132,11 @@ export default function ParticipantsPage() {
           ))}
         </div>
 
-        {rows.length === 0 ? (
+        {failed ? (
+          <p role="alert">Could not load the roster. <button className="underline" onClick={load}>Retry</button></p>
+        ) : !STATIC_DEMO && total === undefined ? (
+          <p>Reading the roster…</p>
+        ) : rows.length === 0 ? (
           <div className="ascii-frame p-10 text-center">
             <p className="font-mono text-[0.78rem] text-fg-dim uppercase tracking-widest mb-3">
               $ participants.list() → []
@@ -130,7 +146,7 @@ export default function ParticipantsPage() {
             </p>
           </div>
         ) : visible.length === 0 ? (
-          <p className="ritual text-fg-muted">No one matches this filter.</p>
+          !waitlist.length && <p className="ritual text-fg-muted">No one matches this filter.</p>
         ) : (
           <ul className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {visible.map((p) => (

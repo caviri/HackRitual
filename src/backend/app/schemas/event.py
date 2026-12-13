@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, StringConstraints
 
 EventState = Literal["DRAFT", "OPEN", "FROZEN", "FINAL", "ARCHIVED"]
 LeaderboardMode = Literal["best", "latest"]
 AgentPolicy = Literal["allowed", "forbidden"]
+
+
+EventAction = Literal["register", "teams", "propose", "submit"]
+
+
+class ActionWindow(BaseModel):
+    phase_id: str
+    starts_at: datetime | None
+    ends_at: datetime | None
+    extended_until: datetime | None = None
+
+
+class DeadlineExtension(BaseModel):
+    action: EventAction
+    until: AwareDatetime
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
 class Track(BaseModel):
@@ -23,7 +39,10 @@ class Track(BaseModel):
 class EventConfig(BaseModel):
     """The configurable rules of the ritual, stored as JSON on the Event."""
 
+    action_phases: dict[EventAction, str] = Field(default_factory=dict)
     registration_open: bool = True
+    event_capacity: int = 0
+    team_capacity: int = 0
     submission_limit_per_participant: int = 10
     submission_limit_window_hours: int = 24
     leaderboard_mode: LeaderboardMode = "best"
@@ -42,6 +61,9 @@ class EventResponse(BaseModel):
     start: datetime
     end: datetime
     config: EventConfig
+    auto_transitions: bool
+    actions: dict[EventAction, bool]
+    action_windows: dict[EventAction, ActionWindow]
 
 
 class StateTransitionRequest(BaseModel):
@@ -82,7 +104,10 @@ class EventMetaUpdate(BaseModel):
 class EventConfigUpdate(BaseModel):
     """Partial update of event configuration. Only set fields are changed."""
 
+    action_phases: dict[EventAction, str] | None = None
     registration_open: bool | None = None
+    event_capacity: int | None = Field(None, ge=0, strict=True)
+    team_capacity: int | None = Field(None, ge=0, strict=True)
     submission_limit_per_participant: int | None = Field(None, ge=1)
     submission_limit_window_hours: int | None = Field(None, ge=1)
     leaderboard_mode: LeaderboardMode | None = None

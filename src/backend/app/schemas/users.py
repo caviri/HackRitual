@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 VALID_ROLES = {"user", "admin", "judge", "mod"}
 
@@ -13,13 +13,43 @@ class UserDetail(BaseModel):
     display_name: str | None = None
     role: str
     status: str
-    # Plaintext by design — the admin panel is the distribution desk for
-    # access passwords (copy/mailto). Admin-only responses.
-    access_password: str | None = None
     created_at: datetime
     last_login_at: datetime | None = None
 
     model_config = {"from_attributes": True}
+
+
+class UserKeyIssued(UserDetail):
+    """A reissued key is returned only to the keeper who requested it."""
+
+    access_password: str = Field(repr=False)
+    is_waiting: bool
+
+
+class CsvCreatedUser(BaseModel):
+    application_id: str
+    user_id: str
+    name: str
+    email: str
+    team: str | None
+    is_waiting: bool = False
+    team_note: str | None = None
+    access_password: str = Field(repr=False)
+
+
+class CsvImportError(BaseModel):
+    row: int
+    reason: str
+
+
+class CsvSkippedUser(CsvImportError):
+    email: str
+
+
+class CsvImportResponse(BaseModel):
+    created: list[CsvCreatedUser]
+    skipped: list[CsvSkippedUser]
+    errors: list[CsvImportError]
 
 
 class UserListResponse(BaseModel):

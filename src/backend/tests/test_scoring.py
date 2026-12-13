@@ -125,7 +125,7 @@ class TestScoreEndpoints:
             await _submit(client, token, proj, pid, title="x", description="y")
         ).json()["id"]
 
-        resp = await client.get(f"/api/submissions/{sub_id}/score")
+        resp = await client.get(f"/api/submissions/{sub_id}/score", headers=_headers(token))
         assert resp.status_code == status.HTTP_200_OK
         body = resp.json()
         assert body["score_value"] == 30  # title 10 + description 20
@@ -138,7 +138,7 @@ class TestScoreEndpoints:
         proj = _make_project(pid)
         sub_id = (await _submit(client, token, proj, pid, title="x")).json()["id"]
 
-        resp = await client.get(f"/api/submissions/{sub_id}/score")
+        resp = await client.get(f"/api/submissions/{sub_id}/score", headers=_headers(token))
         assert resp.status_code == status.HTTP_404_NOT_FOUND
 
     @pytest.mark.asyncio
@@ -169,7 +169,9 @@ class TestScoreEndpoints:
         sub_id = (
             await _submit(client, token, proj, pid, title="x", description="y")
         ).json()["id"]
-        score_id = (await client.get(f"/api/submissions/{sub_id}/score")).json()["id"]
+        score_id = (
+            await client.get(f"/api/submissions/{sub_id}/score", headers=_headers(token))
+        ).json()["id"]
 
         resp = await client.patch(
             f"/api/admin/scores/{score_id}",
@@ -193,7 +195,9 @@ class TestScoreEndpoints:
         token, pid = _make_participant()
         proj = _make_project(pid)
         sub_id = (await _submit(client, token, proj, pid, title="x")).json()["id"]
-        score_id = (await client.get(f"/api/submissions/{sub_id}/score")).json()["id"]
+        score_id = (
+            await client.get(f"/api/submissions/{sub_id}/score", headers=_headers(token))
+        ).json()["id"]
 
         resp = await client.patch(
             f"/api/admin/scores/{score_id}",
@@ -240,7 +244,7 @@ class TestLeaderboard:
             participant_id=p.id,
             version=1,
             title="t",
-            status="withdrawn" if withdrawn else "draft",
+            status="withdrawn" if withdrawn else "final",
         )
         if created is not None:
             sub.created_at = created
@@ -305,7 +309,7 @@ class TestLeaderboard:
                 participant_id=pid,
                 version=2,
                 title="t2",
-                status="draft",
+                status="final",
             )
             new_sub.created_at = now
             db.add(new_sub)
@@ -337,7 +341,15 @@ class TestLeaderboardEndpoint:
         _set_event("OPEN")
         token, pid = _make_participant()
         proj = _make_project(pid)
-        await _submit(client, token, proj, pid, title="x", description="y", payload_json='{"m":1}')
+        offered = await _submit(
+            client, token, proj, pid, title="x", description="y", payload_json='{"m":1}'
+        )
+        sealed = await client.patch(
+            f"/api/submissions/{offered.json()['id']}",
+            headers=_headers(token),
+            json={"status": "final"},
+        )
+        assert sealed.status_code == 200
 
         resp = await client.get("/api/leaderboard")
         assert resp.status_code == status.HTTP_200_OK

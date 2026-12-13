@@ -29,6 +29,8 @@ MINIMAL_ENV = {
     # Rate limiting is exercised by its own tests, which enable it explicitly.
     "ENABLE_RATE_LIMIT": "false",
     "ENABLE_WORKER": "false",
+    "AUTO_TRANSITIONS": "false",
+    "DEMO_STAGES": "false",
 }
 
 
@@ -40,33 +42,46 @@ def _set_env(tmp_path_factory):
     upload_dir = str(tmp / "uploads")
     os.makedirs(upload_dir, exist_ok=True)
 
-    env = {**MINIMAL_ENV, "DB_PATH": db_file, "UPLOAD_DIR": upload_dir}
-    original = {}
-    for k, v in env.items():
-        original[k] = os.environ.get(k)
-        os.environ[k] = v
-
-    yield db_file
-
-    for k, v in original.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
+    env = {
+        **MINIMAL_ENV,
+        "DB_PATH": db_file,
+        "UPLOAD_DIR": upload_dir,
+        "PRIVATE_UPLOAD_DIR": str(tmp / "private"),
+        "BACKUP_DIR": str(tmp / "backups"),
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        for key, value in env.items():
+            patch.setenv(key, value)
+        for key in (
+            "GITHUB_TOKEN",
+            "HACKRITUAL_GITHUB_TOKEN",
+            "GITHUB_EXPORT_REPO",
+            "ACCESS_KEY_SECRET",
+        ):
+            patch.delenv(key, raising=False)
+        yield db_file
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _create_tables(_set_env):
     """Create all DB tables once per test session (after env is set)."""
     import app.models  # noqa: F401 — registers all models on Base.metadata
-    from app.database import Base, engine  # imported AFTER env is set
+    from app.database import Base, SessionLocal, engine
+    from app.services.event import ensure_event
+
     Base.metadata.create_all(engine)
+    # ASGITransport does not invoke lifespan. Seed the event even for a
+    # focused test run, as startup does before serving the first request.
+    with SessionLocal() as db:
+        ensure_event(db)
+        db.commit()
     yield
+    engine.dispose()
 
 
 @pytest.fixture()
 async def client(_create_tables):
-    """Async HTTP client wired to the FastAPI app (with lifespan)."""
+    """Async HTTP client wired to an in-process app without background workers."""
     from app.main import create_app
     app = create_app()
     async with AsyncClient(

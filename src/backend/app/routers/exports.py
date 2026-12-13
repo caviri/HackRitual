@@ -12,9 +12,9 @@ now?"). The full bundle is admin-only and gated on the ritual being sealed.
 from __future__ import annotations
 
 import json
-import os
+import re
 import uuid
-from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -31,14 +31,21 @@ from app.schemas.export import (
     ExportGenerateResponse,
     ExportPreviewResponse,
     ExportRequest,
+    RedactionMode,
 )
 from app.services import export_bundle, github_push, task_queue
 from app.services.audit import log_action
 from app.services.export import build_export
 from app.services.showcase import build_showcase
 from app.services.showcase_html import render_showcase_html
+from app.utils.files import atomic_write, storage_lock, storage_path
 
 router = APIRouter(prefix="/api/export", tags=["export"])
+
+
+def _filename_id(event_id: str) -> str:
+    """Use a portable name even for events with spaces, slashes or non-ASCII IDs."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", event_id)[:80].strip("-") or "event"
 
 
 # ─── Full backup bundle ──────────────────────────────────────────────────────
@@ -48,6 +55,7 @@ router = APIRouter(prefix="/api/export", tags=["export"])
 def export_zip(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
+    _primary: None = Depends(require_primary_db),
 ) -> Response:
     event = db.get(Event, settings.event_id) or db.query(Event).first()
     if event is None:
@@ -62,8 +70,9 @@ def export_zip(
         content=payload,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="hackritual-{event.id}.zip"',
+            "Content-Disposition": f'attachment; filename="hackritual-{_filename_id(event.id)}.zip"',
             "Content-Length": str(len(payload)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -76,7 +85,7 @@ def showcase_json(db: Session = Depends(get_db)) -> Response:
     """The showcase as JSON — drop into any static site or stream into analytics."""
     data = build_showcase(db)
     payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-    event_id = data["event"]["id"]
+    event_id = _filename_id(data["event"]["id"])
     return Response(
         content=payload,
         media_type="application/json; charset=utf-8",
@@ -88,17 +97,17 @@ def showcase_json(db: Session = Depends(get_db)) -> Response:
 
 
 @router.get("/showcase.html")
-def showcase_html(db: Session = Depends(get_db)) -> HTMLResponse:
-    """Standalone themed HTML showcase. Self-contained, host anywhere."""
+def showcase_html(dl: bool = False, db: Session = Depends(get_db)) -> HTMLResponse:
+    """Open the public showcase inline or pass dl=1 to save an offline copy."""
     data = build_showcase(db)
     html = render_showcase_html(data)
-    event_id = data["event"]["id"]
+    event_id = _filename_id(data["event"]["id"])
+    disposition = "attachment" if dl else "inline"
     return HTMLResponse(
         content=html,
         headers={
-            # `inline` so the browser renders it; admins can save-as if they want
-            # to host elsewhere. A separate `?dl=1` param flips to attachment.
-            "Content-Disposition": f'inline; filename="hackritual-{event_id}-showcase.html"',
+            "Content-Disposition": f'{disposition}; filename="hackritual-{event_id}-showcase.html"',
+            "Cache-Control": "no-store",
         },
     )
 
@@ -112,24 +121,28 @@ def showcase_html(db: Session = Depends(get_db)) -> HTMLResponse:
 
 admin_export_router = APIRouter(prefix="/api/admin/export", tags=["export"])
 
-# export_id → {path, size, mode, created_at}
 _EXPORTS: dict[str, dict] = {}
 
 
-def _export_dir() -> str:
-    path = os.path.join(os.path.dirname(os.path.abspath(settings.db_path)), "exports")
-    os.makedirs(path, exist_ok=True)
-    return path
+def _record(export_id: str) -> dict:
+    record = _EXPORTS.get(export_id)
+    if not record or record["event_id"] != settings.event_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "export not found")
+    return record
 
 
 @admin_export_router.get("/preview", response_model=ExportPreviewResponse)
 def export_preview(
-    redaction_mode: str = "public",
+    response: Response,
+    redaction_mode: RedactionMode = "public",
+    include_audit: bool = True,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
+    _primary: None = Depends(require_primary_db),
 ) -> ExportPreviewResponse:
-    """Counts and an estimated size without generating the bundle."""
-    redaction = export_bundle.RedactionConfig(mode=redaction_mode)
+    """Preview counts and uncompressed size without storing an archive."""
+    response.headers["Cache-Control"] = "private, no-store"
+    redaction = export_bundle.RedactionConfig(mode=redaction_mode, include_audit=include_audit)
     result = export_bundle.preview(db, redaction)
     return ExportPreviewResponse(**result)
 
@@ -137,6 +150,7 @@ def export_preview(
 @admin_export_router.post("", response_model=ExportGenerateResponse)
 def generate_export(
     body: ExportRequest,
+    response: Response,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
     _primary: None = Depends(require_primary_db),
@@ -153,14 +167,15 @@ def generate_export(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc))
 
     export_id = str(uuid.uuid4())
-    path = os.path.join(_export_dir(), f"{export_id}.zip")
-    with open(path, "wb") as f:
-        f.write(payload)
+    path = storage_path(Path(settings.db_path).parent, f"exports/{export_id}.zip")
+    with storage_lock:
+        atomic_write(path, payload)
+    response.headers["Cache-Control"] = "private, no-store"
     _EXPORTS[export_id] = {
+        "event_id": settings.event_id,
         "path": path,
-        "size": len(payload),
         "mode": body.redaction_mode,
-        "created_at": datetime.now(UTC).isoformat(),
+        "include_audit": body.include_audit,
     }
     return ExportGenerateResponse(
         export_id=export_id,
@@ -175,15 +190,18 @@ def generate_export(
 def download_export(
     export_id: str,
     _admin: User = Depends(require_admin),
+    _primary: None = Depends(require_primary_db),
 ) -> FileResponse:
     """Stream a previously generated export ZIP."""
-    record = _EXPORTS.get(export_id)
-    if record is None or not os.path.exists(record["path"]):
+    record = _record(export_id)
+    if not record["path"].is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "export not found")
+    event_id = _filename_id(record["event_id"])
     return FileResponse(
         record["path"],
         media_type="application/zip",
-        filename=f"hackritual-export-{export_id}.zip",
+        filename=f"hackritual-{event_id}-{record['mode']}-{export_id}.zip",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -203,10 +221,12 @@ def push_github(
     admin: User = Depends(require_admin),
     _primary: None = Depends(require_primary_db),
 ) -> dict:
-    """Queue an async push of the export (JSON + static site) to GitHub."""
-    record = _EXPORTS.get(export_id)
-    if record is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "export not found")
+    """Queue publication of a public JSON export and static site to GitHub."""
+    record = _record(export_id)
+    if record["mode"] != "public":
+        raise HTTPException(
+            409, "Only public exports can be published. Private exports are download-only."
+        )
     if not settings.github_export_repo or not settings.github_token:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -221,6 +241,7 @@ def push_github(
         payload={
             "export_id": export_id,
             "redaction_mode": record["mode"],
+            "include_audit": record["include_audit"],
             "branch": branch,
             "commit_message": body.commit_message,
         },

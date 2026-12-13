@@ -1,12 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  CMS_PAGES,
-  getStageData,
-  parseStageFromUrl,
-  type StageData,
-} from '../lib/mocks';
+import { CMS_PAGES } from '../lib/mocks';
+import { STATIC_DEMO } from '../lib/api';
+import { useStage } from '../lib/use-stage';
 
 interface Item {
   kind: 'project' | 'team' | 'participant' | 'page' | 'route';
@@ -58,13 +55,8 @@ export function CommandPalette() {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
-  const [stage, setStage] = useState<StageData>(getStageData('OPEN'));
+  const stage = useStage();
   const input = useRef<HTMLInputElement | null>(null);
-
-  // Hydrate stage data once on mount.
-  useEffect(() => {
-    setStage(getStageData(parseStageFromUrl(window.location.search)));
-  }, []);
 
   // Keyboard listener — Cmd-K / Ctrl-K toggles; Esc closes.
   useEffect(() => {
@@ -91,32 +83,32 @@ export function CommandPalette() {
   const items: Item[] = useMemo(() => {
     const all: Item[] = [
       ...ROUTE_ITEMS,
-      ...stage.proposals.map<Item>((p) => ({
+      ...(STATIC_DEMO ? stage.proposals : []).map<Item>((p) => ({
         kind: 'project',
         label: p.title,
         sublabel: `#${String(p.id).padStart(3, '0')} · ${p.track}`,
         href: `/projects/${p.id}/`,
         glyph: '◆',
       })),
-      ...stage.teams.map<Item>((t) => ({
+      ...(STATIC_DEMO ? stage.teams : []).map<Item>((t) => ({
         kind: 'team',
         label: t.name,
         sublabel: `team · ${t.members.length} members`,
         href: `/teams/${t.handle}/`,
         glyph: '◇',
       })),
-      ...stage.participants.map<Item>((p) => ({
+      ...(STATIC_DEMO ? stage.participants : []).map<Item>((p) => ({
         kind: 'participant',
         label: p.displayName ?? p.handle,
         sublabel: `[${p.kind}] · ${p.affiliation ?? p.meta}`,
         href: `/participants/${p.handle}/`,
         glyph: '·',
       })),
-      ...Object.values(CMS_PAGES).map<Item>((p) => ({
+      ...(STATIC_DEMO ? Object.values(CMS_PAGES) : []).map<Item>((p) => ({
         kind: 'page',
         label: p.title,
         sublabel: `page · ${p.blurb}`,
-        href: `/pages/${p.slug}/`,
+        href: `/pages/?slug=${p.slug}`,
         glyph: '▰',
       })),
     ];
@@ -180,7 +172,7 @@ export function CommandPalette() {
               setCursor(0);
             }}
             onKeyDown={onInputKey}
-            placeholder="search projects, teams, people, pages…"
+            placeholder={STATIC_DEMO ? 'search projects, teams, people, pages…' : 'search routes…'}
             className="flex-1 bg-transparent outline-none font-mono text-[0.95rem] text-fg placeholder:text-fg-dim"
           />
           <kbd className="font-mono text-[0.6rem] text-fg-dim border border-rule px-1">esc</kbd>

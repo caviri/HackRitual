@@ -59,10 +59,16 @@ def privacy() -> dict:
     return {
         "collects": [
             "Email address — for your account and so organizers can reach you.",
-            "Display name and affiliation — provided voluntarily for your profile.",
-            "Submissions — the work you offer during the event.",
+            "Application answers, preferences and publication choices.",
+            "Profile, portrait, team membership, submissions, evidence and scores.",
+            "Jury assignments and votes when those features are enabled.",
             "An audit trail of consequential admin actions.",
         ],
+        "publication": {
+            "profile": "Public name and affiliation require permission. The portrait has a separate choice.",
+            "work": "Team names, proposed projects, public images and eligible final entries can be public.",
+            "evidence": "Private evidence is restricted to the submitting participant and keepers.",
+        },
         "cookies": {
             "count": 1,
             "name": "session",
@@ -77,11 +83,11 @@ def privacy() -> dict:
         },
         "statistics": "aggregate only — no per-user analytics, no third-party trackers",
         "retention": {
-            "sessions": "expire per JWT TTL; cleaned hourly",
-            "rate_limit_data": "in-memory only; cleared on restart",
-            "event_data": "until export or deletion",
-            "export_public": "curated, with emails hashed",
+            "sessions": "expire after the configured session lifetime",
+            "rate_limit_data": "stored in memory until expiry or restart",
+            "event_data": "kept until the organizer deletes the data and retained copies",
+            "export_public": "excludes account emails, email hashes, application answers and private evidence",
+            "backups": "private recovery copies may contain the complete event database and uploads",
         },
-        "your_rights": "Under GDPR you may access, rectify, or request deletion of your "
-        "personal data — contact the event administrator.",
+        "your_rights": "Contact the event organizer to request access, correction or deletion.",
     }

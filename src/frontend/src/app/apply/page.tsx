@@ -1,64 +1,45 @@
 'use client';
 
 import { useState } from 'react';
-import { api, ApiError } from '../../lib/api';
-
-type Step = 'petition' | 'filed';
+import { api } from '../../lib/api';
+import { usePreset } from '../../lib/use-preset';
+import { ActionNotice, FormError, useCreate } from '../../components/event-form';
+import { ApplicationFields, useApplicationFields } from '../../components/application-fields';
 
 export default function ApplyPage() {
-  const [step, setStep] = useState<Step>('petition');
+  const preset = usePreset();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [team, setTeam] = useState('');
   const [interest, setInterest] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await api.submitApplication({
-        name: name.trim(),
-        email: email.trim(),
-        team: team.trim() || undefined,
-        project_interest: interest.trim() || undefined,
-      });
-      setStep('filed');
-    } catch (err) {
-      // 404 / 405 / network error → no backend, demo mode files anyway.
-      const transparentFailure =
-        !(err instanceof ApiError) ||
-        err.status === 404 ||
-        err.status === 405 ||
-        err.status === 0;
-      if (transparentFailure) {
-        setStep('filed');
-      } else if (err instanceof ApiError && err.status === 409) {
-        setError('A petition with this address already exists — the keeper has it.');
-      } else if (err instanceof ApiError) {
-        setError(err.body || `the petition was refused (${err.status})`);
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
+  const fields = useApplicationFields();
+  const { busy, disabled, error, clearError, receipt, retry, submit } = useCreate(
+    'register', api.submitApplication, fields.payload.presented_questions && name.trim() && email.trim() ? {
+      ...fields.payload,
+      name: name.trim(),
+      email: email.trim(),
+      team: team.trim() || undefined,
+      project_interest: interest.trim() || undefined,
+    } : null,
+  );
 
   return (
     <section className="mx-auto w-full max-w-md px-6 py-20">
-      {step === 'petition' && (
+      {!receipt && (
         <>
           <p className="prompt font-mono text-[0.78rem] text-fg-muted mb-3">
             ritual.applications.file()
           </p>
           <h1 className="font-display italic text-4xl text-fg mb-3">Petition to join.</h1>
-          <p className="ritual text-fg-muted text-[1.02rem] mb-10 leading-relaxed">
-            Leave your name and address. The organizers review every petition by
-            hand; if approved, your access key arrives from them directly.
+          <p className="ritual text-fg-muted text-[1.02rem] mb-10 leading-relaxed break-words">
+            {preset?.application_intro ?? (
+              <>Leave your name and address. The organizers review every petition by
+                hand. If approved, your access key arrives from them directly.</>
+            )}
           </p>
 
           <form onSubmit={submit} className="space-y-4">
+            <ActionNotice action="register" />
             <label className="block">
               <span className="font-mono text-[0.72rem] uppercase tracking-widest text-fg-dim">
                 name
@@ -67,6 +48,7 @@ export default function ApplyPage() {
                 type="text"
                 required
                 maxLength={120}
+                readOnly={busy}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Mira Vale"
@@ -82,6 +64,7 @@ export default function ApplyPage() {
               <input
                 type="email"
                 required
+                readOnly={busy}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@somewhere.green"
@@ -96,6 +79,7 @@ export default function ApplyPage() {
               <input
                 type="text"
                 maxLength={80}
+                readOnly={busy}
                 value={team}
                 onChange={(e) => setTeam(e.target.value)}
                 placeholder="The Foragers"
@@ -110,6 +94,7 @@ export default function ApplyPage() {
               <textarea
                 rows={4}
                 maxLength={2000}
+                readOnly={busy}
                 value={interest}
                 onChange={(e) => setInterest(e.target.value)}
                 placeholder="A sketch is enough."
@@ -117,14 +102,11 @@ export default function ApplyPage() {
               />
             </label>
 
-            {error && (
-              <p className="ascii-frame !border-danger px-3 py-2 font-mono text-[0.78rem] text-danger">
-                ✕ {error}
-              </p>
-            )}
+            <ApplicationFields fields={fields} busy={busy} error={error} clearError={clearError} />
+            <FormError message={error} />
 
-            <button type="submit" className="btn w-full justify-center" disabled={busy}>
-              {busy ? 'filing…' : 'file the petition →'}
+            <button type="submit" className="btn w-full justify-center" disabled={disabled}>
+              {busy ? 'filing…' : retry ? 'retry petition →' : 'file the petition →'}
             </button>
 
             <p className="font-mono text-[0.7rem] text-fg-dim pt-2 text-center">
@@ -137,7 +119,7 @@ export default function ApplyPage() {
         </>
       )}
 
-      {step === 'filed' && (
+      {receipt && (
         <>
           <p className="prompt font-mono text-[0.78rem] text-fg-muted mb-3">
             ritual.applications.filed()
@@ -152,9 +134,7 @@ export default function ApplyPage() {
             <p className="text-primary mb-2">
               ▸ filed for <span className="text-fg">{email || 'you'}</span>
             </p>
-            <p className="text-fg-muted leading-relaxed">
-              Nothing more is needed from you now. The ritual will call when it is ready.
-            </p>
+            <p className="text-fg-muted break-all">receipt · {receipt.id}</p>
           </div>
 
           <a href="/" className="btn w-full justify-center">

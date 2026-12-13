@@ -131,22 +131,11 @@ def _ensure_event(fresh: bool) -> None:
     DRAFT with default config so the ritual starts from the top — the simulator
     is a demo tool, so a clean slate is the friendly default.
     """
-    from app.config import settings
     from app.database import SessionLocal
-    from app.models.event import Event
+    from app.services.event import ensure_event
 
     with SessionLocal() as db:
-        event = db.get(Event, settings.event_id)
-        if event is None:
-            event = Event(
-                id=settings.event_id,
-                title=settings.event_title,
-                type=settings.event_type,
-                state="DRAFT",
-                start_at=settings.event_start,
-                end_at=settings.event_end,
-            )
-            db.add(event)
+        event = ensure_event(db)
         if fresh:
             event.state = "DRAFT"
             event.config_json = None
@@ -230,6 +219,16 @@ class Ritual:
 
         # Each agent registers a solo participant.
         for agent in CAST:
+            if agent.kind == "agent":
+                created = await self.client.post(
+                    "/api/agents", json={"name": agent.name}, headers=agent.headers
+                )
+                created.raise_for_status()
+                agent.token = created.json()["api_key"]
+                agent.participant_id = created.json()["participant_id"]
+                self.report.participants_created += 1
+                self._say("act", f"{agent.name} joins with its own API key.")
+                continue
             r = await self.client.post(
                 "/api/participants",
                 json={
@@ -244,6 +243,9 @@ class Ritual:
                 self.report.participants_created += 1
                 self._say("act", f"{agent.name} ({agent.kind}) steps into the circle.")
             elif r.status_code == 400:
+                existing = await self.client.get("/api/auth/me", headers=agent.headers)
+                existing.raise_for_status()
+                agent.participant_id = existing.json()["participant"]["id"]
                 # Already gathered (re-run) — tolerate it.
                 self._say("warn", f"{agent.name} was already among the gathered.")
 
@@ -323,14 +325,6 @@ class Ritual:
                     captain, proj, self.team_id, "mycelium-mesh", "demo.mp4 · report.pdf"
                 )
                 if sub_id:
-                    self.sealed_submission_id = sub_id
-                    r = await self.client.patch(
-                        f"/api/submissions/{sub_id}",
-                        json={"status": "final"},
-                        headers=captain.headers,
-                    )
-                    if r.status_code == 200:
-                        self._say("act", "the_owls seal 'mycelium-mesh' as final.")
                     # Attach the artefact's evidence — a report file.
                     fr = await self.client.post(
                         f"/api/submissions/{sub_id}/files",
@@ -346,6 +340,14 @@ class Ritual:
                     if fr.status_code == 201:
                         self.report.files_attached += 1
                         self._say("act", "the_owls attach report.md to their offering.")
+                    self.sealed_submission_id = sub_id
+                    r = await self.client.patch(
+                        f"/api/submissions/{sub_id}",
+                        json={"status": "final"},
+                        headers=captain.headers,
+                    )
+                    if r.status_code == 200:
+                        self._say("act", "the_owls seal 'mycelium-mesh' as final.")
 
         # A solo agent offers its work.
         if render.participant_id:

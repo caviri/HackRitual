@@ -3,12 +3,13 @@
 > *Gather your participants. Forge something from nothing. Export the artefact. Dispel the container.*
 
 HackRitual is a **portable, single-container** event platform for hackathons and
-time-bounded collaborative invention. One Docker image, one process, one SQLite
-file. Run the event, export a structured archive, tear it down — no trace left.
+time-bounded collaborative invention. One FastAPI process serves the REST API
+and a Next.js static export. Production needs no Node.js runtime.
 
-A FastAPI backend serves both the REST API and a Next.js static export; there is
-no Node.js runtime in production. The whole state of an event lives in one file
-on disk.
+SQLite holds the event records. Uploaded files and scoring modules live beside
+the database by default. Before shutting down, export the event for participants
+and take a separate [recovery snapshot](docs/backup.md) for the organizers.
+Keep the sign-in secret separate from that snapshot.
 
 **See the demo** → [katospiegel-hackritual.hf.space](https://katospiegel-hackritual.hf.space/) ·
 **Docs** → [caviri.github.io/HackRitual](https://caviri.github.io/HackRitual/)
@@ -21,29 +22,28 @@ on disk.
 DRAFT → OPEN → FROZEN → FINAL → ARCHIVED
 ```
 
-`DRAFT` configure · `OPEN` join, form teams, submit · `FROZEN` submissions close,
-scoring begins · `FINAL` results public, frozen · `ARCHIVED` sealed and ready to
-export. See [docs/event-lifecycle.md](docs/event-lifecycle.md).
+Keepers configure the event in `DRAFT`. Registration, team changes and
+proposals have independent windows. Participants edit and seal work in
+`OPEN`. Scoring may continue in `FROZEN`. Only final entries count, and
+`FINAL` locks the verdict. See the [event lifecycle](docs/event-lifecycle.md).
 
 ---
 
 ## How people join
 
-The platform sends **no email**. Credentials travel by the organizer's hand:
+1. Visitors apply at **`/apply/`**. Organizers can customize the questions,
+   import a CSV, and set individual and team capacity in the keeper console.
+2. Approve applications at **`/admin/applications/`**. The delivery panel shows
+   each new key **once**. Copy the message or open it in your mail client
+   before leaving the panel. HackRitual sends no email.
+3. Sign in at **`/signin/`** with the key. A waiting-list key lets people check
+   their status. A keeper can replace a lost key, which invalidates the old one.
+4. Join a team by invite code or work solo. Choose the submitting identity
+   before saving a draft. A successful hand-in shows a server receipt.
 
-1. Visitors petition at **`/apply/`** (name, email, optional team) — or the
-   organizer bulk-imports a `name,email,team,project` CSV.
-2. The organizer approves petitions at **`/admin/applications/`**. Each approval
-   mints the user and a generated **access key** (`word-word-NNNN`).
-3. Two buttons per approved row — **copy message** and **mailto** — compose the
-   delivery note with the key and signin link; the organizer sends it from
-   their own mail client.
-4. The participant signs in at **`/signin/`** with the key alone — it is both
-   credential and identity. Lost keys are regenerated in the admin panel.
-
-Admins bootstrap from env: `ADMIN_SEED_EMAILS` + `ADMIN_PASSWORD` (the first
-seed address is re-synced to `ADMIN_PASSWORD` on every boot, so a changed env
-var + restart always restores access).
+The first address in `ADMIN_SEED_EMAILS` uses `ADMIN_PASSWORD` on every boot.
+Keep `ACCESS_KEY_SECRET` stable and back it up separately. See
+[configuration and key recovery](docs/configuration.md).
 
 ---
 
@@ -58,24 +58,42 @@ var + restart always restores access).
 
 ## Quick start
 
+Use Python 3.11, uv, Node 20 and Corepack. Start at the repository root.
+For a first installation, copy `.env.example` to `.env`, set the admin credentials,
+and generate independent random values for `JWT_SECRET` and `ACCESS_KEY_SECRET`.
+For native development set `DB_PATH=../../data/app.db` and
+`UPLOAD_DIR=../../data/uploads` relative to `src/backend`.
+
 ```bash
-git clone <repo-url> && cd HackRitual
-cd src/backend && uv sync --extra dev
-cp ../../.env.example ../../.env   # set JWT_SECRET, EVENT_*, ADMIN_SEED_EMAILS, ADMIN_PASSWORD
-uv run hackritual migrate
-uv run hackritual serve --reload   # → http://localhost:7860
+mkdir -p data
+cd src/frontend
+corepack pnpm install --frozen-lockfile
+corepack pnpm build
+cd ../backend
+uv sync --locked --extra dev
+uv run --locked --env-file ../../.env hackritual migrate
+uv run --locked --env-file ../../.env hackritual serve --host 127.0.0.1
 ```
 
-Tests: `cd src/backend && uv run pytest -v`. The `hackritual` CLI exposes
-`serve`, `migrate`, `health`, and `info` (run `hackritual --help`).
+Open [the local event](http://localhost:7860) and sign in with `ADMIN_PASSWORD`.
+For a disposable rehearsal, run `make test` or follow the
+[browser test guide](docs/development.md#browser-tests). Neither needs a real event.
+
+**Upgrading an existing event**. Take a protected copy of the database and
+uploads first. The migration replaces readable login keys with verifiers and
+cannot be reversed. Preserve the matching secret outside the event volume.
+Follow the [recovery checklist](docs/backup.md) before replacing a live instance.
 
 ---
 
 ## Run in Docker
 
+Use the `/data` paths from `.env.example` and a persistent volume writable by
+UID 1000. The entrypoint runs migrations before serving the site.
+
 ```bash
 docker build -f tools/image/docker/Dockerfile -t hackritual .
-docker run -p 7860:7860 --env-file .env -v $(pwd)/data:/data hackritual
+docker run -p 127.0.0.1:7860:7860 --env-file .env -v hackritual-data:/data hackritual
 curl http://localhost:7860/api/health
 ```
 
@@ -97,6 +115,36 @@ HF reads the Space card (`sdk: docker`, `app_port: 7860`) from YAML frontmatter 
 the top of the README. To keep this README clean on GitHub, that card lives in
 `hf-space-header.yml` and the sync workflow prepends it to the README only when
 pushing to the Space. Full guide: [docs/deployment.md](docs/deployment.md).
+
+---
+
+## Run an event with Claude Code
+
+From a checkout, run `claude --plugin-dir ./plugins/hackritual`. To install the
+published plugin from the repository's default branch, run these commands in
+Claude Code.
+
+```text
+/plugin install hackritual --marketplace caviri/HackRitual
+/reload-plugins
+```
+
+The plugin uses Python 3.11+ and the event origin in `HACKRITUAL_API_URL`.
+Give agents `HACKRITUAL_API_KEY` for `/hackritual:participate` and
+`/hackritual:submit`. Keepers use `/hackritual:manage` and
+`/hackritual:export` with `HACKRITUAL_KEEPER_PASSWORD` in a separate session.
+Keep credentials out of prompts, settings committed to Git and shared files.
+
+Browsers that support **WebMCP** can use the signed-in site and ask for
+approval on the page. See [agent setup](docs/agent-guide.md) for browser
+tools, the optional stdio MCP server and the REST workflow.
+
+## Save the results
+
+Go to **Admin → Event exports** at `/admin/#exports`. Keepers can preview
+counts and sizes, save HTML or JSON, or create a public ZIP. Extract it and
+open `index.html` offline. Private records and [recovery snapshots](docs/backup.md)
+belong on protected storage.
 
 ---
 
@@ -125,15 +173,17 @@ One container, one process, one SQLite file.
 | [docs/configuration.md](docs/configuration.md) | Environment-variable reference |
 | [docs/deployment.md](docs/deployment.md) | HF Spaces, Docker, local |
 | [docs/admin-guide.md](docs/admin-guide.md) · [docs/agent-guide.md](docs/agent-guide.md) | Running an event · bot/agent API |
+| [docs/backup.md](docs/backup.md) | Snapshots and offline recovery |
+| [docs/development.md](docs/development.md) | Development and verification |
+| [TODO.md](TODO.md) | Event readiness and follow-up work |
 | [CHANGELOG.md](CHANGELOG.md) | Changes |
 
 ---
 
 ## Status
 
-All 20 spec steps are addressed; the backend is feature-complete across MVP-1
-through MVP-4 and the cross-cutting steps, with **300+ tests passing**. The Next.js
-app builds as a static export and the participant and keeper's-console flows are
-wired to the live API. See [CHANGELOG.md](CHANGELOG.md) for the detailed history.
+CI checks the CLI, migrations, API contract, backend suite, static build and
+browser journeys. See [TODO.md](TODO.md) for the readiness review and remaining
+operator checks.
 
 Licensed under the [MIT License](LICENSE).

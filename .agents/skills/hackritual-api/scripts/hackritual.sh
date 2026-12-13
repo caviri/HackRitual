@@ -29,7 +29,7 @@ Usage: hackritual.sh <command> [args]
 
   health                              GET /api/health
   event                               GET /api/event
-  login <email> [code]                request a code, then verify (prompts if code omitted)
+  login                               prompt for the issued access password
   me                                  GET /api/auth/me
   logout                              POST /api/auth/logout
   register <display_name> [affil]     POST /api/participants (solo)

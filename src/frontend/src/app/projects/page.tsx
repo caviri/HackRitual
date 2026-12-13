@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
 import { DitheredImage } from '../../components/dithered-image';
 import { useStage } from '../../lib/use-stage';
+import { awards } from '../../lib/awards';
 import {
   api,
   backendPresent,
@@ -33,6 +34,7 @@ interface ProjectRow {
 export default function ProjectsPage() {
   const data = useStage();
   const [track, setTrack] = useState<string | null>(null);
+  const [hasAwards, setHasAwards] = useState(false);
   const [live, setLive] = useState<boolean | null>(null);
   const [real, setReal] = useState<{
     projects: ProjectDTO[];
@@ -45,6 +47,7 @@ export default function ProjectsPage() {
     setTrack(url.searchParams.get('track'));
     void backendPresent().then(async (ok) => {
       if (ok) {
+        void awards.list().then((result) => setHasAwards(result.enabled)).catch(() => {});
         const [projects, tracks, participants] = await Promise.all([
           api.projects(),
           api.tracks(),
@@ -167,6 +170,7 @@ export default function ProjectsPage() {
             </button>
           ))}
           <span className="flex-1" />
+          {hasAwards && <Link href="/awards/" className="btn">Awards and voting</Link>}
           <Link href="/projects/new/" className="btn !py-1.5 !px-3 !text-[0.7rem]">
             ◆ propose
           </Link>

@@ -1,150 +1,81 @@
-# Event Lifecycle (The Ritual)
+# Event lifecycle
 
-Every HackRitual deployment follows a linear state machine called **the Ritual**.
-Only admins can advance the state. Transitions are logged to the audit log.
+A deployment hosts one event. FastAPI checks its state and the current UTC
+time when it accepts a change. Read `GET /api/event` for the state, the
+`actions` booleans and the applicable windows. A form left open in a browser
+cannot extend a deadline.
 
----
-
-## State Machine
-
-```
-                        ┌─────────┐
-         deploy +       │         │
-         configure ────►│  DRAFT  │
-                        │         │
-                        └────┬────┘
-                             │
-                    admin opens event
-                             │
-                        ┌────▼────┐
-                        │         │  ← participants register
-                        │  OPEN   │  ← submissions accepted
-                        │         │  ← scoring runs live
-                        └────┬────┘
-                             │
-                   admin freezes event
-                   (deadline reached)
-                             │
-                        ┌────▼────┐
-                        │         │  ← no new submissions
-                        │ FROZEN  │  ← scoring backlog drains
-                        │         │  ← disputes resolved
-                        └────┬────┘
-                             │
-                   admin finalises results
-                             │
-                        ┌────▼────┐
-                        │         │  ← leaderboard locked
-                        │  FINAL  │  ← scores immutable
-                        │         │  ← export can be triggered
-                        └────┬────┘
-                             │
-                   admin exports + archives
-                             │
-                        ┌────▼────┐
-                        │         │  ← read-only
-                        │ARCHIVED │  ← export bundle available
-                        │         │  ← container can be removed
-                        └─────────┘
+```text
+DRAFT → OPEN → FROZEN → FINAL → ARCHIVED
+         ↑        │
+         └────────┘  explicit keeper confirmation
 ```
 
----
-
-## Permitted Operations by State
+## What each state allows
 
 | Operation | DRAFT | OPEN | FROZEN | FINAL | ARCHIVED |
-|-----------|-------|------|--------|-------|----------|
-| Edit event metadata | admin | — | — | — | — |
-| Register participant | admin | admin + self | — | — | — |
-| Create submission | — | yes | — | — | — |
-| Score submission | — | yes | yes | — | — |
-| View leaderboard | admin | yes | yes | yes | yes |
-| Freeze event | — | admin | — | — | — |
-| Finalise results | — | — | admin | — | — |
-| Export bundle | admin | admin | admin | admin | yes |
-| Archive | — | — | — | admin | — |
-| Any write | yes | yes | yes | — | — |
+|---|---|---|---|---|---|
+| Public applications and self-registration | conditional | conditional | closed | closed | closed |
+| Team changes and proposals | conditional | conditional | closed | closed | closed |
+| Edit submission text, files or status | closed | conditional | closed | closed | closed |
+| Score, override or rescore | closed | yes | yes | locked | locked |
+| Cast a vote in an enabled, open category | no | no | eligible voters | no | no |
+| Close or publish a category | no | no | keeper | keeper | no |
+| Take a private recovery snapshot | keeper | keeper | keeper | keeper | keeper |
+| Download the final recovery ZIP at `/api/export.zip` | no | no | no | keeper | keeper |
 
----
+The public standings include only eligible final submissions with a current
+scored verdict. Draft scores are provisional. On hand-in the service discards
+the preview and, when automatic scoring is enabled, scores the sealed text and
+attachments. A manual event can run without automatic scoring.
 
-## State Transition Detail
+## Registration, capacity and time windows
 
-### DRAFT → OPEN (Summon → Gather)
+- `registration_open` controls public applications and self-registration.
+  Existing users can still sign in when intake closes. Keepers can approve an
+  existing application or import a walk-in during DRAFT or OPEN. Exceptions
+  to closed registration appear in the audit trail.
+- The event capacity counts people. A team's size limit is independent.
+  Zero means unlimited. The waiting list uses arrival order. See
+  [roster operations](admin-guide.md#4-monitor-during-the-event).
+- Bind `register`, `teams`, `propose` or `submit` to a phase to narrow its
+  hours. A start is inclusive and an end is exclusive. No binding means the
+  lifecycle and manual settings decide.
+- Set `AUTO_TRANSITIONS=true` to open at the configured start and freeze at
+  the end. The write checks enforce the closing instant even between scheduler
+  ticks. Manual events stay open until a keeper changes the state, subject to
+  any shorter phase deadlines. Dates are stored as UTC instants.
+- To extend a bound window, send `POST /api/admin/event/extend` with
+  `action`, `until` and a reason. The extension must end in the future,
+  later than the current deadline. It cannot pass an automatic freeze.
+  The public timeline shows the revised time. The reason stays in the
+  keeper audit trail.
 
-**Who:** Admin only
+## Changing state
 
-**Pre-conditions:**
-- Event metadata configured (title, start, end, type)
-- At least one scoring module or function defined
-- Admin has reviewed participant registration settings
+Use the keeper console or `POST /api/admin/event/state`. For example, freeze
+the event with `{"state":"FROZEN","reason":"Deadline reached"}`.
 
-**Side effects:**
-- Audit log entry: `event.opened`
-- (Optional) notification email to registered participants
-
----
-
-### OPEN → FROZEN (Create → Conclude)
-
-**Who:** Admin only (typically at submission deadline)
-
-**Pre-conditions:**
-- Event is `OPEN`
-
-**Side effects:**
-- All in-flight scoring tasks continue running
-- New submission attempts return `403 Forbidden`
-- Audit log entry: `event.frozen`
-
----
-
-### FROZEN → FINAL
-
-**Who:** Admin only
-
-**Pre-conditions:**
-- Scoring backlog is empty (all submissions have a `SCORED` or `FAILED` status)
-- Disputes resolved / disqualifications applied
-
-**Side effects:**
-- Leaderboard is locked (scores become immutable)
-- Any re-score triggered after this point requires un-finalising (admin action, logged)
-- Audit log entry: `event.finalised`
-
----
-
-### FINAL → ARCHIVED
-
-**Who:** Admin only
-
-**Pre-conditions:**
-- Export bundle generated successfully (or admin explicitly skips)
-
-**Side effects:**
-- All write endpoints return `423 Locked`
-- Export bundle marked as final
-- (Optional) push to GitHub repository
-- Audit log entry: `event.archived`
-
----
-
-## The Ritual Metaphor
-
-| Phase | State | Meaning |
-|-------|-------|---------|
-| **Summon** | DRAFT → OPEN | The ritual circle is drawn; participants are called |
-| **Gather** | OPEN (early) | Participants arrive and form their groups |
-| **Create** | OPEN (active) | The forge is hot; work is submitted and scored |
-| **Conclude** | OPEN → FROZEN → FINAL | The hammer falls; results are locked |
-| **Archive** | FINAL → ARCHIVED | The ritual is inscribed and the circle released |
-
----
+1. **DRAFT → OPEN** locks the leaderboard mode. Choose `best` or `latest`
+   before opening. Each participant has at most one ranked entry.
+2. **OPEN → FROZEN** closes editing, uploads, hand-in and withdrawal. Resolve
+   outstanding jobs, correct verdicts and run any optional ballots. A closed
+   write returns HTTP 409 without changing the saved work.
+3. **FROZEN → OPEN** requires `{"state":"OPEN","confirm":true}`. Review
+   deadlines and automatic freezing first. Reopening the state alone does
+   not extend an expired phase.
+4. **FROZEN → FINAL** requires the scoring queue to drain. A queued or running
+   scoring job blocks publication. Check `GET /api/admin/queue/status` and
+   inspect failed work before committing to the result.
+5. **FINAL → ARCHIVED** seals the event. Publish any intended award winners
+   first. Scores remain locked in both states, including changes attempted
+   by a late worker. There is no operation to undo FINAL.
 
 ## Re-scoring
 
-Re-scoring (triggering scoring again for all or selected submissions) is allowed:
-- Any time in `OPEN` or `FROZEN`
-- In `FINAL` only after an explicit admin "un-finalise" action (logged)
-
-Re-scores update the `scores` table with a new `scorer_version` and timestamp.
-The original scores are not deleted — a full audit trail is preserved.
+During OPEN or FROZEN, a keeper can rescore a single submission through
+`POST /api/admin/submissions/{id}/rescore` or queue a batch with
+`POST /api/admin/scoring/rescore-all`. Re-scoring with the same scorer
+version replaces that verdict. A different scorer version produces a new
+verdict. The most recent verdict determines eligibility and score. Review
+the standings and the [backup procedure](backup.md) before locking results.

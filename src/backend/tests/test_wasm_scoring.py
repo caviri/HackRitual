@@ -177,7 +177,7 @@ class TestWasmEndpoints:
             headers=_headers(token),
         )
         sub_id = sub.json()["id"]
-        score = await client.get(f"/api/submissions/{sub_id}/score")
+        score = await client.get(f"/api/submissions/{sub_id}/score", headers=_headers(token))
         assert score.status_code == 200
         assert score.json()["score_value"] == 42.0
         assert score.json()["scorer_version"] == version

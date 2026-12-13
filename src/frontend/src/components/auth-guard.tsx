@@ -2,8 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { api } from '../lib/api';
-import { backendAvailable } from '../lib/use-stage';
+import { api, STATIC_DEMO } from '../lib/api';
 
 type Gate = 'checking' | 'allowed' | 'denied';
 
@@ -15,10 +14,7 @@ type Gate = 'checking' | 'allowed' | 'denied';
  * This guard is the matching front-of-house: it asks `/api/auth/me` and only
  * renders the console for an admin session.
  *
- * Demo mode is preserved deliberately. When no backend is reachable (the static
- * export served on its own, `event_id === 'demo'`), the guard lets the UI
- * through so the console can still be explored. A live backend with a
- * non-admin (or absent) session is redirected to the gate.
+ * Only an explicitly built static preview can bypass the session check.
  */
 export function AuthGuard({
   children,
@@ -39,17 +35,7 @@ export function AuthGuard({
       const me = await api.me();
       if (cancelled) return;
 
-      if (me?.role === role) {
-        setGate('allowed');
-        return;
-      }
-
-      // No matching session. If there's no live backend, this is the static
-      // demo — let it through rather than trapping the visitor at the gate.
-      const live = await backendAvailable();
-      if (cancelled) return;
-
-      if (!live) {
+      if (STATIC_DEMO || me?.role === role) {
         setGate('allowed');
         return;
       }

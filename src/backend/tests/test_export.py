@@ -104,13 +104,11 @@ class TestExportBundle:
         assert manifest["event"]["state"] == "FINAL"
         assert manifest["counts"]["participants"] >= 1
 
-    def test_public_mode_hashes_emails(self):
-        from app.config import settings
+    def test_public_mode_omits_email_identifiers(self):
         from app.database import SessionLocal
         from app.services.export_bundle import (
             RedactionConfig,
             build_bundle,
-            email_hash,
         )
 
         _set_event("FINAL")
@@ -127,7 +125,7 @@ class TestExportBundle:
 
         pub = _participant(public, pid)
         assert "email" not in pub
-        assert pub["email_hash"] == email_hash(email, settings.event_id)
+        assert "email_hash" not in pub
 
         priv = _participant(private, pid)
         assert priv["email"] == email
@@ -170,6 +168,119 @@ class TestExportBundle:
 # Endpoints
 # ============================================================================ #
 class TestExportEndpoints:
+    @pytest.mark.asyncio
+    async def test_download_names_keep_unusual_event_ids_out_of_file_paths(
+        self, client, monkeypatch
+    ):
+        from app.config import settings
+        from app.database import SessionLocal
+        from app.models.event import Event
+
+        token, _, _ = _make_participant(role="admin")
+        monkeypatch.setattr(settings, "event_id", 'winter/2026 "final"')
+        _set_event("FINAL")
+        try:
+            for suffix in ("/showcase.json", "/showcase.html?dl=1", ".zip"):
+                result = await client.get(f"/api/export{suffix}", headers=_headers(token))
+                assert result.status_code == 200
+                filename = result.headers["content-disposition"].split("filename=")[1].strip('"')
+                assert filename.startswith("hackritual-winter-2026-final")
+                assert "/" not in filename and '"' not in filename
+            assert result.content.startswith(b"PK")
+        finally:
+            with SessionLocal() as db:
+                db.delete(db.get(Event, settings.event_id))
+                db.commit()
+
+    @pytest.mark.asyncio
+    async def test_showcase_can_be_opened_or_saved_offline_with_literal_text(self, client):
+        from app.config import settings
+        from app.database import SessionLocal
+        from app.models.event import Event
+
+        _set_event("OPEN")
+        title = "Brace </script> & <example>"
+        with SessionLocal() as db:
+            event = db.get(Event, settings.event_id)
+            previous = event.title
+            event.title = title
+            db.commit()
+            try:
+                preview = await client.get("/api/export/showcase.html")
+                saved = await client.get("/api/export/showcase.html?dl=1")
+            finally:
+                event.title = previous
+                db.commit()
+        assert preview.headers["content-disposition"].startswith("inline;")
+        assert saved.headers["content-disposition"].startswith("attachment;")
+        for response in (preview, saved):
+            assert response.status_code == 200
+            assert "no-store" in response.headers["cache-control"]
+            assert "fonts.googleapis.com" not in response.text
+            assert "fonts.gstatic.com" not in response.text
+            assert response.text.count("</script>") == 1
+            embedded = response.text.split('id="hackritual-showcase">')[1].split("</script>")[0]
+            assert json.loads(embedded)["event"]["title"] == title
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["public", "private"])
+    @pytest.mark.parametrize("audit", [False, True])
+    async def test_preview_matches_archive_audience_and_audit_choice(self, client, mode, audit):
+        _set_event("OPEN")
+        token, _, email = _make_participant(role="admin")
+        options = {"redaction_mode": mode, "include_audit": audit}
+        headers = _headers(token)
+        preview = await client.get("/api/admin/export/preview", params=options, headers=headers)
+        assert preview.status_code == 200
+        assert "no-store" in preview.headers["cache-control"]
+        generated = await client.post("/api/admin/export", json=options, headers=headers)
+        receipt = generated.json()
+        download = await client.get(receipt["download_url"], headers=headers)
+        assert download.status_code == 200
+        assert receipt["size_bytes"] == len(download.content)
+        assert mode in download.headers["content-disposition"]
+        assert "no-store" in download.headers["cache-control"]
+        with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+            contents = {name: archive.read(name) for name in archive.namelist()}
+        manifest = json.loads(contents["manifest.json"])
+        assert manifest["privacy"]["redaction_mode"] == mode
+        assert manifest["counts"] == preview.json()["counts"]
+        assert ("audit_log.json" in contents) is audit
+        assert ("audit_log" in manifest["counts"]) is audit
+        assert (email.encode() in b"".join(contents.values())) is (mode == "private")
+        assert ("index.html" in contents) is (mode == "public")
+        if mode == "public":
+            assert b"<!doctype html>" in contents["index.html"]
+            assert b"fonts.googleapis.com" not in contents["index.html"]
+        size = sum(len(data) for data in contents.values())
+        assert abs(preview.json()["estimated_size_mb"] * 1024 * 1024 - size) < 100
+
+    @pytest.mark.asyncio
+    async def test_download_stays_bound_to_the_generating_event(self, client, monkeypatch):
+        from app.config import settings
+
+        _set_event("OPEN")
+        token, _, _ = _make_participant(role="admin")
+        headers = _headers(token)
+        archive = await client.post(
+            "/api/admin/export", json={"redaction_mode": "private"}, headers=headers
+        )
+        url = archive.json()["download_url"]
+        assert (await client.get(url)).status_code == 401
+        monkeypatch.setattr(settings, "event_id", "different-event")
+        assert (await client.get(url, headers=headers)).status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_export_honors_storage_reserve(self, client, monkeypatch):
+        from app.config import settings
+
+        _set_event("OPEN")
+        token, _, _ = _make_participant(role="admin")
+        monkeypatch.setattr(settings, "storage_reserve_bytes", 2**62)
+        generated = await client.post("/api/admin/export", json={}, headers=_headers(token))
+        assert generated.status_code == 507
+        assert "download_url" not in generated.text
+
     @pytest.mark.asyncio
     async def test_preview_requires_admin(self, client):
         _set_event("FINAL")

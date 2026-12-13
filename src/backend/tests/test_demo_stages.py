@@ -407,6 +407,23 @@ def test_outdated_snapshot_rebuilds_on_fingerprint_mismatch(demo_mode):
     assert build_stage("OPEN", force=False) is False  # now current
 
 
+def test_reused_snapshot_restores_the_primary_keeper_without_rebuilding(demo_mode, monkeypatch):
+    from app.config import settings
+    from app.database import get_sessionmaker
+    from app.services.auth import get_user_by_password
+    from app.services.demo_stages import build_stage
+
+    previous = settings.admin_password
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "admin_password", "New-Keeper-9912")
+        assert build_stage("OPEN") is False
+        with get_sessionmaker("OPEN")() as db:
+            assert get_user_by_password(db, previous) is None
+            assert get_user_by_password(db, "New-Keeper-9912").role == "admin"
+            assert get_user_by_password(db, "fern-lantern-4821").email == "ada@demo.rite"
+    assert build_stage("OPEN") is False
+
+
 def test_frozen_seal_lands_at_the_window_end(demo_mode):
     from datetime import timedelta
 

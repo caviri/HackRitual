@@ -28,10 +28,17 @@ Handler = Callable[[Session, Task], Awaitable[None]]
 # Handlers
 # --------------------------------------------------------------------------- #
 async def _handle_score_submission(db: Session, task: Task) -> None:
+    from app.models.submission import Submission
+    from app.services.event import event_for_write
     from app.services.scoring_service import score_submission
 
     if not task.ref_id:
         raise ValueError("score_submission requires ref_id")
+    if event_for_write(db).state not in {"OPEN", "FROZEN"}:
+        return
+    sub = db.get(Submission, task.ref_id, populate_existing=True)
+    if sub and sub.status == "withdrawn":
+        return
     score_submission(db, task.ref_id)
     db.commit()
 

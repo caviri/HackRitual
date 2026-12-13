@@ -20,8 +20,10 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.middleware.actor import Actor, get_optional_actor
 from app.models.audit_log import AuditLog
 from app.models.user import User
+from app.services.publication import PUBLIC_ACTIONS
 
 router = APIRouter(prefix="/api/log", tags=["log"])
 
@@ -85,18 +87,22 @@ def _summarise(meta_json: str | None) -> str | None:
 def list_log(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    action_prefix: str | None = Query(
-        None, description="e.g. event., user., participant."
-    ),
+    action_prefix: str | None = Query(None, description="e.g. event., user., participant."),
     actor: str | None = Query(
         None,
         description="Filter by actor — matches against user email or display_name",
     ),
     target_type: str | None = Query(None),
     db: Session = Depends(get_db),
+    viewer: Actor | None = Depends(get_optional_actor),
 ) -> LogPage:
     """Public log feed. Only sanitised fields are returned."""
     q = db.query(AuditLog)
+    admin = bool(viewer and viewer.is_admin)
+    if not admin:
+        q = q.filter(AuditLog.action.in_(PUBLIC_ACTIONS))
+        if actor:
+            return LogPage(entries=[], total=0, limit=limit, offset=offset)
 
     if action_prefix:
         q = q.filter(AuditLog.action.startswith(action_prefix))
@@ -123,7 +129,7 @@ def list_log(
 
     actor_ids = [r.actor_user_id for r in rows if r.actor_user_id]
     actors_by_id: dict[str, str] = {}
-    if actor_ids:
+    if admin and actor_ids:
         for u in db.query(User).filter(User.id.in_(actor_ids)).all():
             actors_by_id[u.id] = u.display_name or u.email.split("@")[0]
 
@@ -132,11 +138,11 @@ def list_log(
             id=r.id,
             ts=r.created_at,
             actor=actors_by_id.get(r.actor_user_id) if r.actor_user_id else None,
-            actor_id=r.actor_user_id,
+            actor_id=r.actor_user_id if admin else None,
             action=r.action,
             target_type=r.target_type,
-            target_id=r.target_id,
-            summary=_summarise(r.metadata_json),
+            target_id=r.target_id if admin else None,
+            summary=_summarise(r.metadata_json) if admin else None,
         )
         for r in rows
     ]

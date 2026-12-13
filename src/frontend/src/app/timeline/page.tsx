@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
-import { useStage } from '../../lib/use-stage';
+import { useEvent } from '../../lib/use-stage';
+import { ACTION_LABELS, ACTIONS, deadlineFor, displayInstant } from '../../lib/time';
 import { api, backendPresent, type PhaseDTO } from '../../lib/api';
 
 const STATUS_COLOR: Record<string, string> = {
@@ -30,7 +31,7 @@ const PHASE_GLYPHS = ['◇', '◆', '▢'];
 function phaseStatus(p: PhaseDTO, now: Date): PhaseRow['status'] {
   const start = p.starts_at ? new Date(p.starts_at) : null;
   const end = p.ends_at ? new Date(p.ends_at) : null;
-  if (end && now > end) return 'completed';
+  if (end && now >= end) return 'completed';
   if (start && now >= start) return 'active';
   return 'upcoming';
 }
@@ -63,23 +64,22 @@ function toRow(p: PhaseDTO, i: number, now: Date): PhaseRow {
 }
 
 export default function TimelinePage() {
-  const data = useStage();
+  const { stage: data, event, can } = useEvent();
   const [live, setLive] = useState<boolean | null>(null);
-  const [livePhases, setLivePhases] = useState<PhaseRow[]>([]);
+  const [livePhases, setLivePhases] = useState<PhaseDTO[]>([]);
 
   useEffect(() => {
     void backendPresent().then(async (ok) => {
       if (ok) {
-        const phases = await api.phases();
-        const now = new Date();
-        setLivePhases(phases.map((p, i) => toRow(p, i, now)));
+        setLivePhases(await api.phases());
       }
       setLive(ok);
     });
   }, []);
 
   // live !== false → API phases (even when empty); mocks only when backend absent
-  const phases: PhaseRow[] = live !== false ? livePhases : data.phases;
+  const now = new Date();
+  const phases: PhaseRow[] = live !== false ? livePhases.map((p, i) => toRow(p, i, now)) : data.phases;
 
   const subtitle = {
     DRAFT: 'The phases, scheduled but not yet under way.',
@@ -99,6 +99,31 @@ export default function TimelinePage() {
       />
 
       <section className="mx-auto w-full max-w-5xl px-6 py-16">
+        {event && (
+          <section className="mb-12">
+            <h2 className="font-display italic text-2xl mb-4">Activity windows</h2>
+            <ul className="grid gap-3 sm:grid-cols-2">
+              {ACTIONS.map((action) => {
+                const window = event.action_windows?.[action];
+                const deadline = deadlineFor(event, action);
+                return (
+                  <li key={action} className="ascii-frame p-4 space-y-2 font-mono text-[0.8rem]">
+                    <div className="flex flex-wrap gap-2 justify-between">
+                      <span>{ACTION_LABELS[action]}</span>
+                      <span className={can(action) ? 'text-primary' : 'text-warm'}>{can(action) ? 'open' : 'closed'}</span>
+                    </div>
+                    {window?.starts_at && <p>Starts {displayInstant(window.starts_at)}</p>}
+                    <p className="text-fg-muted">
+                      {deadline ? (
+                        <>{window?.extended_until ? 'Extended until ' : 'Closes '}{displayInstant(deadline)}</>
+                      ) : 'The keeper controls this window.'}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
         {phases.length === 0 ? (
           <div className="ascii-frame p-10 text-center">
             <p className="font-mono text-[0.78rem] text-fg-dim uppercase tracking-widest mb-3">

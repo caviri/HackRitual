@@ -17,6 +17,7 @@ from app.config import settings
 from app.models.event import Event
 from app.services.event import load_config
 from app.services.leaderboard import build_leaderboard
+from app.services.publication import PublicProfiles, public_finals, public_participants
 
 _CSS = """\
 :root { --bg:#0a0c07; --fg:#e8e6d8; --muted:#8a8f78; --accent:#7c9858; --rule:#1a2410; }
@@ -71,26 +72,17 @@ def generate(db: Session) -> dict[str, bytes]:
     state = event.state if event else "UNKNOWN"
     mode = load_config(event).get("leaderboard_mode", "best") if event else "best"
 
-    rows = build_leaderboard(db, settings.event_id, mode=mode, limit=1000)
-    participants = (
-        db.query(Participant)
-        .filter(Participant.event_id == settings.event_id)
-        .order_by(Participant.display_name)
-        .all()
-    )
-    submissions = (
-        db.query(Submission)
-        .filter(
-            Submission.event_id == settings.event_id,
-            Submission.status != "withdrawn",
-        )
-        .all()
-    )
+    rows = build_leaderboard(db, settings.event_id, mode=mode, limit=None)
+    profiles = PublicProfiles(db)
+    participants = [
+        profiles.participant(p) for p in public_participants(db).order_by(Participant.id)
+    ]
+    submissions = public_finals(db).order_by(Submission.created_at).all()
 
     # ── index ──
     top_rows = "".join(
-        f"<tr><td class=rank>{i}</td><td>{escape(r.participant.display_name)}</td>"
-        f"<td>{r.score:.1f}</td></tr>"
+        f"<tr><td class=rank>{i}</td><td>{escape(profiles.name(r.participant))}</td>"
+        f"<td>{escape(r.project.title)}</td><td>{r.score:.1f}</td></tr>"
         for i, r in enumerate(rows[:10], 1)
     )
     index_body = (
@@ -103,23 +95,23 @@ def generate(db: Session) -> dict[str, bytes]:
         f"<div class=card><div class=n>{len(rows)}</div><div class=l>ranked</div></div>"
         "</div>"
         "<h2>Top 10</h2>"
-        f"<table><thead><tr><th>rank</th><th>participant</th><th>score</th></tr></thead>"
-        f"<tbody>{top_rows or '<tr><td colspan=3>no scored entries</td></tr>'}</tbody></table>"
+        f"<table><thead><tr><th>rank</th><th>participant</th><th>project</th><th>score</th></tr></thead>"
+        f"<tbody>{top_rows or '<tr><td colspan=4>no scored entries</td></tr>'}</tbody></table>"
         "<p><a href=leaderboard.html>Full leaderboard →</a></p>"
     )
 
     # ── leaderboard ──
     lb_rows = "".join(
-        f"<tr><td class=rank>{i}</td><td>{escape(r.participant.display_name)}</td>"
+        f"<tr><td class=rank>{i}</td><td>{escape(profiles.name(r.participant))}</td>"
         f"<td>{escape(r.participant.type)}</td><td>{r.submission_count}</td>"
-        f"<td>{r.score:.1f}</td></tr>"
+        f"<td>{escape(r.project.title)}</td><td>{r.score:.1f}</td></tr>"
         for i, r in enumerate(rows, 1)
     )
     lb_body = (
         f"<h1>Leaderboard</h1><p class=sub>{escape(title)} — {len(rows)} ranked</p>{_nav()}"
         "<table><thead><tr><th>rank</th><th>participant</th><th>type</th>"
-        "<th>subs</th><th>score</th></tr></thead>"
-        f"<tbody>{lb_rows or '<tr><td colspan=5>no scored entries</td></tr>'}</tbody></table>"
+        "<th>subs</th><th>project</th><th>score</th></tr></thead>"
+        f"<tbody>{lb_rows or '<tr><td colspan=6>no scored entries</td></tr>'}</tbody></table>"
     )
 
     # ── participants ──

@@ -25,12 +25,12 @@ from app.schemas.participants import (
     TeamResponse,
 )
 from app.services.audit import log_action
+from app.services.capacity import admit, change_status
+from app.services.event import event_actions, event_for_write, is_gathering, require_registration
 from app.services.participants import (
     add_agent_to_team,
-    can_register_participant,
     create_solo_participant,
     create_team,
-    get_event_state,
     get_participant_by_id,
     get_team_by_invite_code,
     get_team_members,
@@ -42,8 +42,9 @@ from app.services.participants import (
     regenerate_invite_code,
     remove_team_member,
     update_participant,
-    update_participant_status,
 )
+from app.services.publication import PublicProfiles, public_participants
+from app.services.receipts import IdempotencyKey, RequestReceipt
 
 router = APIRouter(prefix="/api", tags=["participants"])
 
@@ -52,22 +53,24 @@ def get_event_id(db: Session) -> str:
     """Get the current event ID."""
     from app.config import settings
     
-    event = db.query(Participant).first()
-    if event:
-        return event.event_id
-    # Fallback to settings
     return settings.event_id
 
 
 def _require_membership_open(db: Session) -> None:
     """Rosters move only while the gates are open — membership is sealed
     alongside the submissions. Admin moderation paths skip this."""
-    event_state = get_event_state(db)
-    if not can_register_participant(event_state):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Team membership is sealed in {event_state} state",
-        )
+    event = event_for_write(db)
+    if not event_actions(db, event)["teams"]:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Team membership is closed.")
+
+
+def _require_mutable_roster(db: Session, user: User) -> None:
+    """Keep moderation possible during review, then lock the published roster."""
+    if user.role == "admin":
+        if event_for_write(db).state in {"FINAL", "ARCHIVED"}:
+            raise HTTPException(409, "The roster is locked.")
+    else:
+        _require_membership_open(db)
 
 
 def _member_public(db: Session, m: ParticipantMember) -> TeamMemberPublic | None:
@@ -78,7 +81,9 @@ def _member_public(db: Session, m: ParticipantMember) -> TeamMemberPublic | None
         if user is None:
             return None
         return TeamMemberPublic(
-            display_name=user.display_name or "anonymous",
+            display_name=user.display_name
+            if user.publish_profile and user.display_name and user.status == "active"
+            else "anonymous",
             role_in_team=m.role_in_team,
             kind="human",
         )
@@ -122,13 +127,10 @@ def create_participant(
     current_user: User = Depends(get_current_user),
 ):
     """Create a solo participant profile."""
-    event_state = get_event_state(db)
-    if not can_register_participant(event_state):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Participant registration is not allowed in {event_state} state",
-        )
-    
+    require_registration(db)
+    if data.type != "human":
+        raise HTTPException(422, "Use the dedicated team or agent registration form.")
+
     event_id = get_event_id(db)
     
     try:
@@ -153,6 +155,11 @@ def list_participants_endpoint(
 ):
     """List all active participants (public endpoint)."""
     event_id = get_event_id(db)
+    if status != "active":
+        return ParticipantListResponse(
+            participants=[], total=0, page=page, per_page=per_page, pages=0
+        )
+    profiles = PublicProfiles(db)
     participants, total = list_participants(
         db, event_id, participant_type=type, status=status, page=page, per_page=per_page
     )
@@ -160,7 +167,7 @@ def list_participants_endpoint(
     pages = (total + per_page - 1) // per_page
     
     return ParticipantListResponse(
-        participants=participants,
+        participants=[profiles.participant(p) for p in participants],
         total=total,
         page=page,
         per_page=per_page,
@@ -225,17 +232,20 @@ def get_participant(
     from app.models.participant_member import ParticipantMember
     from app.models.project import Project
 
-    participant = get_participant_by_id(db, participant_id)
+    participant = public_participants(db).filter_by(id=participant_id).first()
     if not participant:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Participant not found")
 
-    response = ParticipantDetailResponse.model_validate(participant)
+    profiles = PublicProfiles(db)
+    response = ParticipantDetailResponse(**profiles.participant(participant).model_dump())
 
     response.projects = [
         RelatedProject(id=p.id, title=p.title, status=p.status, track_id=p.track_id)
         for p in (
             db.query(Project)
-            .filter(Project.proposed_by_participant_id == participant.id)
+            .filter(
+                Project.proposed_by_participant_id == participant.id, Project.status != "rejected"
+            )
             .order_by(Project.created_at)
             .all()
         )
@@ -249,7 +259,7 @@ def get_participant(
             info = _member_public(db, m)
             if info is not None:
                 response.members.append(info)
-    elif user_ids or agent_ids:
+    elif (user_ids or agent_ids) and profiles.identified(participant):
         from sqlalchemy import or_
 
         # The teams this participant's people — or its agent credential —
@@ -300,6 +310,7 @@ def list_teams(db: Session = Depends(get_db)) -> list[TeamPublicResponse]:
             Participant.event_id == event_id,
             Participant.type == "team",
             Participant.status == "active",
+            Participant.is_waiting.is_(False),
         )
         .order_by(Participant.created_at)
         .all()
@@ -315,41 +326,43 @@ def list_teams(db: Session = Depends(get_db)) -> list[TeamPublicResponse]:
     return out
 
 
+def _team_response(db: Session, team: Participant) -> TeamResponse:
+    response = TeamResponse.model_validate(team)
+    response.invite_code = team.invite_code or ""
+    response.members = [
+        info for m in get_team_members(db, team.id) if (info := _member_info(db, m)) is not None
+    ]
+    return response
+
+
 @router.post("/teams", response_model=TeamResponse, status_code=status.HTTP_201_CREATED)
 def create_team_endpoint(
     data: TeamCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    request_key: IdempotencyKey = None,
 ):
-    """Create a new team."""
-    event_state = get_event_state(db)
-    if not can_register_participant(event_state):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Team creation is not allowed in {event_state} state",
-        )
-    
+    """Create a new team or return a captain's existing receipt."""
+    receipt = RequestReceipt.start(db, request_key, f"user:{current_user.id}", "team", data)
+    if previous := receipt.replay(db, Participant):
+        if not is_team_captain(db, current_user.id, previous.id):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Captain access required.")
+        return _team_response(db, previous)
+    _require_membership_open(db)
     event_id = get_event_id(db)
     
     try:
-        team, invite_code = create_team(db, current_user, data.display_name, data.affiliation, data.links, event_id)
+        team, _ = create_team(
+            db, current_user, data.display_name, data.affiliation, data.links, event_id
+        )
+        receipt.record(db, team.id)
         log_action(db, "team.formed", actor_id=current_user.id,
                    target_type="participant", target_id=team.id,
                    metadata={"handle": team.display_name})
         db.commit()
         db.refresh(team)
-        
-        # Build response with members
-        member_list = [
-            info
-            for m in get_team_members(db, team.id)
-            if (info := _member_info(db, m)) is not None
-        ]
 
-        response = TeamResponse.model_validate(team)
-        response.invite_code = invite_code
-        response.members = member_list
-        return response
+        return _team_response(db, team)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
@@ -376,18 +389,8 @@ def join_team_endpoint(
                    metadata={"handle": team.display_name})
         db.commit()
         db.refresh(team)
-        
-        # Build response with members
-        member_list = [
-            info
-            for m in get_team_members(db, team.id)
-            if (info := _member_info(db, m)) is not None
-        ]
 
-        response = TeamResponse.model_validate(team)
-        response.invite_code = team.invite_code or ""
-        response.members = member_list
-        return response
+        return _team_response(db, team)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
@@ -403,8 +406,7 @@ def enlist_agent_endpoint(
     AND own the agent — consent travels with the credential. Admins may
     enlist any active agent anywhere. Removal goes through the ordinary
     captain-only member removal."""
-    if current_user.role != "admin":
-        _require_membership_open(db)
+    _require_mutable_roster(db, current_user)
     team = get_participant_by_id(db, team_id)
     if not team or team.type != "team":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
@@ -478,8 +480,7 @@ def remove_member_endpoint(
     """Remove a team member. Captains and admins may remove anyone; the
     owner of an enlisted agent may pull their own agent's seat. Sealed for
     non-admins once the gates close."""
-    if current_user.role != "admin":
-        _require_membership_open(db)
+    _require_mutable_roster(db, current_user)
     team = get_participant_by_id(db, team_id)
     if not team or team.type != "team":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
@@ -505,6 +506,8 @@ def remove_member_endpoint(
             detail="Only the team captain (or the agent's owner) can remove members",
         )
 
+    if member.role_in_team == "captain":
+        raise HTTPException(409, "Transfer the captaincy before removing this member.")
     remove_team_member(db, team_id, member_id)
     db.commit()
 
@@ -561,6 +564,7 @@ def transfer_captain_endpoint(
     """Pass the captaincy to another human member of the team. Only the
     current captain (or an admin) may pass it; agents cannot hold it. This
     is what unblocks a captain who wants to leave."""
+    _require_mutable_roster(db, current_user)
     team = get_participant_by_id(db, team_id)
     if not team or team.type != "team":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
@@ -611,6 +615,7 @@ def regenerate_invite_endpoint(
     current_user: User = Depends(get_current_user),
 ):
     """Regenerate team invite code (captain only)."""
+    _require_membership_open(db)
     team = get_participant_by_id(db, team_id)
     if not team or team.type != "team":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
@@ -622,25 +627,11 @@ def regenerate_invite_endpoint(
         )
     
     try:
-        new_code = regenerate_invite_code(db, team_id)
+        regenerate_invite_code(db, team_id)
         db.commit()
         db.refresh(team)
-        
-        # Build response with members
-        member_list = [
-            info
-            for m in get_team_members(db, team.id)
-            if (info := _member_info(db, m)) is not None
-        ]
 
-        response = TeamResponse.model_validate(team)
-        response.invite_code = new_code
-        response.members = member_list
-        log_action(db, "team.invite_regenerated", actor_id=current_user.id,
-                   target_type="participant", target_id=team.id,
-                   metadata={"handle": team.display_name})
-        db.commit()
-        return response
+        return _team_response(db, team)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
@@ -663,14 +654,20 @@ def admin_create_participant(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
-    """Admin: Create a participant on behalf of a user."""
-    event_id = get_event_id(db)
-    
+    """Create a walk-in record and log any exception to public registration."""
+    event = event_for_write(db)
+    if not is_gathering(event):
+        raise HTTPException(409, "Admissions are locked.")
+    event_id = event.id
+
     if user_id:
         user = db.query(User).filter(User.id == user_id).first()
         if not user:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-        participant = create_solo_participant(db, user, data, event_id)
+        try:
+            participant = create_solo_participant(db, user, data, event_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     else:
         # Create without user link (for agents or special cases)
         participant = Participant(
@@ -681,8 +678,17 @@ def admin_create_participant(
             links_json=None if not data.links else str(data.links),
             status="active",
         )
+        admit(db, participant)
         db.add(participant)
-    
+    db.flush()
+    log_action(
+        db,
+        "participant.admitted",
+        actor_id=current_user.id,
+        target_type="participant",
+        target_id=participant.id,
+        metadata={"registration_override": not event_actions(db, event)["register"]},
+    )
     db.commit()
     db.refresh(participant)
     return participant
@@ -696,17 +702,15 @@ def admin_update_participant_status(
     current_user: User = Depends(require_admin),
 ):
     """Admin: Update participant status (moderation)."""
+    _require_mutable_roster(db, current_user)
     participant = get_participant_by_id(db, participant_id)
     if not participant:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Participant not found")
-    
-    updated = update_participant_status(db, participant, data.status)
+
+    change_status(db, participant, data.status, current_user.id, "Keeper moderation")
     db.commit()
-    db.refresh(updated)
-    
-    # TODO: Log to audit log
-    
-    return updated
+    db.refresh(participant)
+    return participant
 
 
 @router.post("/admin/teams/{team_id}/members")
@@ -718,6 +722,7 @@ def admin_add_member(
     current_user: User = Depends(require_admin),
 ):
     """Admin: Add a user to a team, optionally as captain."""
+    _require_membership_open(db)
     team = get_participant_by_id(db, team_id)
     if not team or team.type != "team":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
@@ -734,7 +739,19 @@ def admin_add_member(
 
     try:
         member = join_team(db, user, team)
+        if role_in_team == "captain":
+            for old in get_team_members(db, team.id):
+                if old.role_in_team == "captain":
+                    old.role_in_team = "member"
         member.role_in_team = role_in_team
+        log_action(
+            db,
+            "team.member_added",
+            actor_id=current_user.id,
+            target_type="participant",
+            target_id=team.id,
+            metadata={"user_id": user_id, "role": role_in_team},
+        )
         db.commit()
         return {"status": "success", "member_id": member.id}
     except ValueError as e:

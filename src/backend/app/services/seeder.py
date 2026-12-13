@@ -33,6 +33,7 @@ from app.models.submission import Submission
 from app.models.track import Track
 from app.models.user import User
 from app.services import demo_art
+from app.services.passwords import access_key_verifier, generate_unique_password
 
 
 def _track_data() -> list[dict]:
@@ -475,7 +476,6 @@ def seed_admin_users(db: Session) -> None:
     import logging
 
     from app.services.audit import log_action
-    from app.services.passwords import generate_unique_password
 
     logger = logging.getLogger(__name__)
     primary_email = settings.admin_seed_email_list[0]
@@ -489,21 +489,37 @@ def seed_admin_users(db: Session) -> None:
                        metadata={"method": "seed_emails"})
             logger.info("Admin user seeded", extra={"email": email})
         elif existing.role != "admin":
+            old_role = existing.role
             existing.role = "admin"
-            log_action(db, "user.role_changed", target_type="user", target_id=existing.id,
-                       metadata={"old_role": existing.role, "new_role": "admin", "method": "seed_emails"})
+            log_action(
+                db,
+                "user.role_changed",
+                target_type="user",
+                target_id=existing.id,
+                metadata={"old_role": old_role, "new_role": "admin", "method": "seed_emails"},
+            )
             logger.info("Existing user promoted to admin", extra={"email": email})
 
         if email == primary_email:
-            if existing.access_password != settings.admin_password:
-                existing.access_password = settings.admin_password
-                logger.info("Primary admin password synced from ADMIN_PASSWORD",
-                            extra={"email": email})
-        elif not existing.access_password:
-            existing.access_password = generate_unique_password(db)
-            logger.info("Generated access password for seeded admin",
-                        extra={"email": email})
-    db.flush()
+            if existing.status != "active":
+                existing.status = "active"
+                log_action(
+                    db,
+                    "user.reactivated",
+                    target_type="user",
+                    target_id=existing.id,
+                    metadata={"method": "seed_emails"},
+                )
+            verifier = access_key_verifier(settings.admin_password)
+            if existing.access_key_verifier != verifier:
+                existing.access_key_verifier = verifier
+                logger.info(
+                    "Primary admin password synced from ADMIN_PASSWORD", extra={"email": email}
+                )
+        elif not existing.access_key_verifier:
+            existing.access_key_verifier = access_key_verifier(generate_unique_password(db))
+            logger.info("Generated access password for seeded admin", extra={"email": email})
+        db.flush()
 
 
 def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str, int]:
@@ -575,6 +591,8 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
         counts["phases_created"] += 1
 
     # ── Pages ──
+    from app.services.pages import page_slug
+
     for pg in _page_data():
         existing = (
             db.query(Page)
@@ -587,6 +605,7 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
             Page(
                 event_id=event_id,
                 title=pg["title"],
+                slug=page_slug(db, pg["title"]),
                 content=pg["content"],
                 visible=True,
                 order=pg["order"],
@@ -693,6 +712,7 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
     db.flush()
 
     upload_root = Path(settings.upload_dir)
+    private_root = Path(settings.private_upload_dir)
     base_login = event.start_at if event else settings.event_start
 
     # ── Users behind the human participants ──
@@ -700,25 +720,25 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
     for u in _user_data():
         existing_user = db.query(User).filter(User.email == u["email"]).first()
         if existing_user is None:
-            password = u["password"]
-            if db.query(User).filter(User.access_password == password).first():
-                from app.services.passwords import generate_unique_password
-
-                password = generate_unique_password(db)
+            verifier = access_key_verifier(u["password"])
+            if db.query(User.id).filter(User.access_key_verifier == verifier).first():
+                verifier = access_key_verifier(generate_unique_password(db))
             existing_user = User(
                 email=u["email"],
                 display_name=u["name"],
                 role=u["role"],
-                access_password=password,
+                access_key_verifier=verifier,
+                # Only the fictional cast opts into both on first creation.
+                publish_profile=True,
+                publish_portrait=True,
                 last_login_at=base_login + timedelta(hours=u["login_hours"]),
             )
             db.add(existing_user)
             db.flush()
             counts["users_created"] += 1
-        elif not existing_user.access_password:
-            from app.services.passwords import generate_unique_password
-
-            existing_user.access_password = generate_unique_password(db)
+        elif not existing_user.access_key_verifier:
+            existing_user.access_key_verifier = access_key_verifier(generate_unique_password(db))
+            db.flush()
         user_by_email[u["email"]] = existing_user
 
     # ── Membership links ── (each user captains their own solo participant,
@@ -795,7 +815,7 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
 
     db.flush()
 
-    # ── Portraits ── (original kept beside the processed copy, like me.py)
+    # ── Portraits ── (only the processed derivative may be public)
     for u in _user_data():
         user = user_by_email.get(u["email"])
         if user is None:
@@ -808,14 +828,15 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
         root = upload_root / "portraits" / user.id
         root.mkdir(parents=True, exist_ok=True)
         original = demo_art.generate_art(f"portrait:{u['email']}", "sprout", (480, 480))
-        original_path = root / "original.png"
+        original_path = private_root / "portraits" / user.id / "original.png"
+        original_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         original_path.write_bytes(original)
         processed = demo_art.generate_processed_art(
             f"portrait:{u['email']}", "sprout", size=(480, 480)
         )
         processed_path = root / f"processed-{hashlib.sha256(processed).hexdigest()[:12]}.png"
         processed_path.write_bytes(processed)
-        user.portrait_original_path = original_path.relative_to(upload_root).as_posix()
+        user.portrait_original_path = original_path.relative_to(private_root).as_posix()
         user.portrait_path = processed_path.relative_to(upload_root).as_posix()
         user.portrait_effect = "dither"
         user.portrait_contrast = 1.8
@@ -890,7 +911,8 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
             .first()
         )
         ext = "png" if mime == "image/png" else "md"
-        file_dir = upload_root / event_id / submission.participant_id / submission.id
+        base = upload_root if mime == "image/png" else private_root
+        file_dir = base / event_id / submission.participant_id / submission.id
         abs_path = file_dir / f"{sha[:12]}.{ext}"
         if existing_file and abs_path.exists():
             return
@@ -900,7 +922,7 @@ def seed_fixtures(db: Session, profile: SeedProfile = FULL_PROFILE) -> dict[str,
             db.add(
                 File(
                     submission_id=submission.id,
-                    path=str(abs_path.relative_to(upload_root).as_posix()),
+                    path=abs_path.relative_to(base).as_posix(),
                     mime_type=mime,
                     size_bytes=len(data),
                     sha256=sha,

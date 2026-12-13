@@ -2,7 +2,8 @@
 
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
-import { api } from '../lib/api';
+import { api, type MeDTO } from '../lib/api';
+import { useEvent } from '../lib/use-stage';
 
 const LINKS = [
   { href: '/overview/', label: 'overview' },
@@ -14,37 +15,53 @@ const LINKS = [
   { href: '/docs/', label: 'handbook' },
 ];
 
-interface Me {
-  id: string;
-  email: string;
-  role: string;
-  display_name?: string | null;
-  participant?: { id: string; display_name: string; type: string } | null;
-  portrait?: {
-    url: string | null;
-    effect: string | null;
-    contrast: number | null;
-    brightness: number | null;
-  } | null;
-}
+type NavUser = Pick<MeDTO, 'id' | 'email' | 'role' | 'participant' | 'portrait'>;
 
 export function Nav() {
-  const [me, setMe] = useState<Me | null | undefined>(undefined); // undefined = loading
+  const { can } = useEvent();
+  const [me, setMe] = useState<NavUser | null>();
   const [open, setOpen] = useState(false);
-  const popRef = useRef<HTMLDivElement | null>(null);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const popRef = useRef<HTMLDivElement>(null);
+  const mobileToggle = useRef<HTMLButtonElement>(null);
+  const header = useRef<HTMLElement>(null);
 
   useEffect(() => {
-    void api.me().then((u) => setMe(u as Me | null));
+    let initial = true;
+    void api.me().then((user) => { if (initial) setMe(user); });
+    function signedIn(event: Event) {
+      initial = false;
+      setMe((event as CustomEvent<NavUser>).detail);
+    }
+    window.addEventListener('hackritual:signed-in', signedIn);
+    return () => {
+      initial = false;
+      window.removeEventListener('hackritual:signed-in', signedIn);
+    };
   }, []);
 
-  // close dropdown on outside click
   useEffect(() => {
-    function onClick(e: MouseEvent) {
+    if (!open && !mobileOpen) return;
+    function outside(e: Event) {
       if (!popRef.current?.contains(e.target as Node)) setOpen(false);
+      if (!header.current?.contains(e.target as Node)) setMobileOpen(false);
     }
-    if (open) window.addEventListener('mousedown', onClick);
-    return () => window.removeEventListener('mousedown', onClick);
-  }, [open]);
+    function escape(e: KeyboardEvent) {
+      if (e.key !== 'Escape') return;
+      if (mobileOpen) mobileToggle.current?.focus();
+      if (open) popRef.current?.querySelector('button')?.focus();
+      setOpen(false);
+      setMobileOpen(false);
+    }
+    window.addEventListener('pointerdown', outside);
+    window.addEventListener('focusin', outside);
+    window.addEventListener('keydown', escape);
+    return () => {
+      window.removeEventListener('pointerdown', outside);
+      window.removeEventListener('focusin', outside);
+      window.removeEventListener('keydown', escape);
+    };
+  }, [open, mobileOpen]);
 
   async function signOut() {
     await api.logout();
@@ -60,9 +77,9 @@ export function Nav() {
   const isAdmin = me?.role === 'admin';
 
   return (
-    <header className="border-b border-rule">
+    <header ref={header} className="border-b border-rule">
       <div className="mx-auto w-full max-w-6xl flex items-center justify-between gap-4 px-6 py-4">
-        <Link href="/" className="group inline-flex items-center gap-2.5 no-underline">
+        <Link href="/" onClick={() => setMobileOpen(false)} className="group inline-flex items-center gap-2.5 no-underline">
           <span className="text-primary text-lg" aria-hidden>◆</span>
           <span className="font-display text-xl leading-none text-fg group-hover:text-primary transition-colors glow-rule">
             HackRitual
@@ -72,7 +89,20 @@ export function Nav() {
           </span>
         </Link>
 
-        <nav className="hidden md:flex items-center gap-5 lg:gap-6 font-mono text-[0.78rem] uppercase tracking-wider min-w-0">
+        <button
+          ref={mobileToggle}
+          type="button"
+          className="lg:hidden inline-flex min-h-11 items-center gap-2 border border-rule px-3 font-mono text-xs uppercase tracking-widest text-fg hover:border-primary"
+          aria-label="Event menu"
+          aria-expanded={mobileOpen}
+          aria-controls="event-menu"
+          onClick={() => setMobileOpen((value) => !value)}
+        >
+          {mobileOpen ? 'close' : 'menu'}
+          <span className="text-primary" aria-hidden>{mobileOpen ? '−' : '+'}</span>
+        </button>
+
+        <nav aria-label="Main" className="hidden lg:flex items-center gap-5 xl:gap-6 font-mono text-[0.78rem] uppercase tracking-wider min-w-0">
           {LINKS.map((l) => (
             <Link
               key={l.href}
@@ -82,17 +112,6 @@ export function Nav() {
               {l.label}
             </Link>
           ))}
-          {/* on md (below lg) we keep just the core 3 to leave room for the chip */}
-          {LINKS.slice(0, 3).map((l) => (
-            <Link
-              key={`md-${l.href}`}
-              href={l.href}
-              className="text-fg-muted hover:text-fg transition-colors whitespace-nowrap lg:hidden"
-            >
-              {l.label}
-            </Link>
-          ))}
-
           {/* identity slot */}
           {me === undefined && (
             <span className="font-mono text-[0.7rem] text-fg-dim animate-pulse">
@@ -112,7 +131,8 @@ export function Nav() {
                 type="button"
                 onClick={() => setOpen((v) => !v)}
                 className="inline-flex items-center gap-1.5 border border-rule hover:border-primary transition-colors px-2 py-1 text-[0.7rem] tracking-wider whitespace-nowrap max-w-[14rem]"
-                aria-haspopup="menu"
+                aria-label="Account"
+                aria-controls="account-links"
                 aria-expanded={open}
                 title={me?.email}
               >
@@ -143,7 +163,7 @@ export function Nav() {
 
               {open && (
                 <div
-                  role="menu"
+                  id="account-links"
                   className="absolute right-0 top-full mt-2 w-64 ascii-frame z-50 animate-rise"
                 >
                   <div className="px-4 py-3 border-b border-rule">
@@ -173,7 +193,7 @@ export function Nav() {
                         onClick={() => setOpen(false)}
                         className="block px-4 py-2 text-fg-muted hover:text-primary hover:bg-bg-elev transition-colors"
                       >
-                        ▸ your portrait
+                        ▸ profile &amp; privacy
                       </Link>
                     </li>
                     <li>
@@ -230,6 +250,44 @@ export function Nav() {
           )}
         </nav>
       </div>
+      <nav
+        id="event-menu"
+        aria-label="Event menu"
+        hidden={!mobileOpen}
+        className="lg:hidden border-t border-rule bg-bg-elev px-6 py-3 font-mono text-[0.8rem]"
+      >
+        {mobileOpen && (
+          <>
+            <div className="grid grid-cols-2 gap-x-4 border-b border-rule pb-2">
+              {[...LINKS, { href: '/pages/', label: 'event pages' }, { href: '/submissions/', label: 'submissions' }].map((l) => (
+                <Link
+                  key={l.href}
+                  href={l.href}
+                  className="flex items-center min-h-11 text-fg hover:text-primary"
+                  onClick={() => setMobileOpen(false)}
+                >
+                  {l.label}
+                </Link>
+              ))}
+            </div>
+            <div className="flex items-center flex-wrap gap-x-5 pt-2 text-primary">
+              {me ? (
+                <>
+                  <Link className="py-3" href="/profile/" onClick={() => setMobileOpen(false)}>profile</Link>
+                  <Link className="py-3" href="/profile/agents/" onClick={() => setMobileOpen(false)}>agents</Link>
+                  {isAdmin && <Link className="py-3" href="/admin/" onClick={() => setMobileOpen(false)}>admin console</Link>}
+                  <button type="button" onClick={signOut} className="py-3 ml-auto text-danger">sign out</button>
+                </>
+              ) : me === null ? (
+                <>
+                  <Link className="py-3" href="/signin/" onClick={() => setMobileOpen(false)}>sign in</Link>
+                  {can('register') && <Link className="py-3" href="/apply/" onClick={() => setMobileOpen(false)}>apply</Link>}
+                </>
+              ) : null}
+            </div>
+          </>
+        )}
+      </nav>
     </header>
   );
 }

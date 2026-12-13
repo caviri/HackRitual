@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 ProjectStatus = Literal["proposed", "approved", "rejected"]
 SubmissionStatus = Literal["draft", "final", "withdrawn"]
@@ -54,6 +55,11 @@ class SubmissionCreate(BaseModel):
 
 
 class SubmissionUpdate(BaseModel):
+    expected_revision: str | None = Field(
+        None,
+        pattern="^[0-9a-f]{64}$",
+        description="Revision returned by the private review endpoint",
+    )
     title: str | None = None
     description: str | None = None
     result: str | None = None
@@ -99,9 +105,24 @@ class SubmissionFileResponse(BaseModel):
     """Metadata for a file attached to a submission (no blob)."""
 
     id: str
+    is_public: bool
     submission_id: str
     filename: str
     mime_type: str
     size_bytes: int
     sha256: str
     created_at: datetime | None = None
+
+
+class SubmissionReview(BaseModel):
+    """A draft can change in place without its version number changing."""
+
+    submission: SubmissionResponse
+    files: list[SubmissionFileResponse]
+
+    @computed_field
+    @property
+    def revision(self) -> str:
+        # File metadata includes each content hash and its publication choice.
+        content = self.model_dump_json(exclude={"revision"})
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()

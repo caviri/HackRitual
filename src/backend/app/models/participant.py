@@ -18,14 +18,15 @@ class Participant(Base):
     display_name: Mapped[str] = mapped_column(String, nullable=False)
     affiliation: Mapped[str | None] = mapped_column(String, nullable=True)
     links_json: Mapped[str | None] = mapped_column(String, nullable=True)  # JSON string
-    invite_code: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)  # For teams
+    invite_code: Mapped[str | None] = mapped_column(String, nullable=True)  # For teams
     # Public crest/portrait served at /uploads/* (seeded art or a member's portrait)
     image: Mapped[str | None] = mapped_column(String, nullable=True)
+    waiting_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     is_waiting: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String, nullable=False, default="active")  # active|disabled|banned
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.utcnow)
 
     __table_args__ = (
         Index("ix_participants_event_id", "event_id"),
-        Index("ix_participants_invite_code", "invite_code"),
+        Index("ix_participants_invite_code", "invite_code", unique=True),
     )

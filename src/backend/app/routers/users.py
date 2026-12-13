@@ -13,13 +13,21 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import get_db, reserve_write
 from app.middleware.auth import require_admin
-from app.schemas.users import VALID_ROLES, UpdateRoleInput, UserDetail, UserListResponse
+from app.schemas.users import (
+    VALID_ROLES,
+    CsvImportResponse,
+    UpdateRoleInput,
+    UserDetail,
+    UserKeyIssued,
+    UserListResponse,
+)
 from app.services.audit import log_action
+from app.services.event import event_actions, event_for_write, is_gathering
 
 logger = logging.getLogger(__name__)
 
@@ -158,53 +166,74 @@ def deactivate_user(
 # POST /api/admin/users/{user_id}/regenerate-password
 # ------------------------------------------------------------------ #
 
-@router.post("/{user_id}/regenerate-password", response_model=UserDetail)
+@router.post("/{user_id}/regenerate-password", response_model=UserKeyIssued)
 def regenerate_password(
     user_id: str,
+    response: Response,
     db: Session = Depends(get_db),
     admin=Depends(require_admin),
-) -> UserDetail:
-    """Mint a fresh access password for a user. The old one stops working
-    immediately; the new one shows in the panel for copy/mailto delivery."""
-    from app.services.passwords import generate_unique_password
+) -> UserKeyIssued:
+    """Replace a key immediately. Deliver the new key from this response."""
+    from app.services.passwords import (
+        access_key_verifier,
+        generate_unique_password,
+        recipient_is_waiting,
+    )
 
+    reserve_write(db)
     user = _get_user_or_404(user_id, db)
-    user.access_password = generate_unique_password(db)
+    password = generate_unique_password(db)
+    user.access_key_verifier = access_key_verifier(password)
+    result = UserKeyIssued(
+        **UserDetail.model_validate(user).model_dump(),
+        access_password=password,
+        is_waiting=recipient_is_waiting(db, user.id),
+    )
     log_action(db, "user.password_regenerated", actor_id=admin.id,
                target_type="user", target_id=user.id)
     db.commit()
-    db.refresh(user)
-    return UserDetail.model_validate(user)
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 # ------------------------------------------------------------------ #
 # POST /api/admin/users/import-csv
 # ------------------------------------------------------------------ #
 
-@router.post("/import-csv")
-async def import_users_csv(
+@router.post("/import-csv", response_model=CsvImportResponse)
+def import_users_csv(
+    response: Response,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     admin=Depends(require_admin),
-) -> dict:
-    """Bulk-create approved users (with access passwords) from a CSV.
+) -> CsvImportResponse:
+    """Bulk-create approved users. Deliver their keys from this response.
 
     Header: ``name,email,team,project`` (team/project optional). Rows sharing
     a team value are gathered into a team participant. Duplicates are skipped
     and reported; bad rows are collected as errors without aborting.
     """
-    from app.config import settings
+    from app.middleware.uploads import CSV_LIMIT, read_upload
     from app.services.csv_import import CsvFormatError, import_csv
 
-    raw = await file.read()
+    raw = read_upload(
+        file,
+        CSV_LIMIT,
+        {"text/csv", "text/plain", "application/vnd.ms-excel", "application/octet-stream"},
+        invalid_size=422,
+    )
+    event = event_for_write(db)
+    if not is_gathering(event):
+        raise HTTPException(status.HTTP_409_CONFLICT, "The event has closed to new participants.")
     try:
-        report = import_csv(db, raw, admin_id=admin.id, event_id=settings.event_id)
-    except CsvFormatError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        report = import_csv(
+            db,
+            raw,
+            admin_id=admin.id,
+            event_id=event.id,
+            registration_override=not event_actions(db, event)["register"],
         )
-    return {
-        "created": report.created,
-        "skipped": report.skipped,
-        "errors": report.errors,
-    }
+    except CsvFormatError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    response.headers["Cache-Control"] = "no-store"
+    return CsvImportResponse.model_validate(report, from_attributes=True)

@@ -9,7 +9,7 @@ export default function ProfileAgentsPage() {
       <PageHeader
         prompt="ritual.me.agents()"
         title="Your agents"
-        subtitle="Mint API keys for bots and processes you own. They participate in your name."
+        subtitle="Issue a key for an independent agent. It can submit solo or for a team that has enlisted it."
         back="/profile/"
         backLabel="your portrait"
       />

@@ -63,7 +63,7 @@ class SlidingWindowRateLimiter:
         headers = {
             "X-RateLimit-Limit": str(max_requests),
             "X-RateLimit-Remaining": str(max(0, remaining)),
-            "X-RateLimit-Reset": str(int(now + window_seconds)),
+            "X-RateLimit-Reset": str(int((hits[0] if hits else now) + window_seconds)),
         }
         return allowed, headers
 
@@ -122,12 +122,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     def __init__(
         self,
         app,
-        public_limit: tuple[int, int] = (60, 60),
+        public_limit: tuple[int, int] = (600, 60),
+        public_write_limit: tuple[int, int] = (60, 60),
         user_limit: tuple[int, int] = (120, 60),
         agent_limit: tuple[int, int] = (60, 60),
     ) -> None:
         super().__init__(app)
         self.public_limit = public_limit
+        self.public_write_limit = public_write_limit
         self.user_limit = user_limit
         self.agent_limit = agent_limit
 
@@ -145,7 +147,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             token = auth[len("Bearer ") :] if auth.startswith("Bearer ") else session
             return f"user:{_hash(token or '')}", *self.user_limit
 
-        return f"ip:{truncate_ip(ip)}", *self.public_limit
+        budget = (
+            self.public_limit
+            if request.method in {"GET", "HEAD", "OPTIONS"}
+            else self.public_write_limit
+        )
+        return f"ip:{truncate_ip(ip)}", *budget
 
     async def dispatch(self, request: Request, call_next) -> Response:
         path = request.url.path
@@ -162,7 +169,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             )
 
         key, max_req, window = self._resolve(request, ip)
-        allowed, headers = limiter.is_allowed(key, max_req, window)
+        # A shared venue network may load several resources per visitor. Never
+        # spend an application or sign-in allowance on those page reads.
+        group = "read" if request.method in {"GET", "HEAD", "OPTIONS"} else "write"
+        allowed, headers = limiter.is_allowed(f"{group}:{key}", max_req, window)
 
         if not allowed:
             abuse_metrics.record_trigger()

@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from tests.test_event import _reset_event
+
+
+@pytest.fixture(autouse=True)
+def open_project_links():
+    _reset_event("OPEN")
+    yield
+    _reset_event("OPEN")
 
 
 def _make_user(role: str = "user"):
@@ -147,3 +157,111 @@ async def test_repo_list_reports_can_edit(client):
     )
     assert owner.json()["can_edit"] is True
     assert owner.json()["repositories"] == []
+
+
+async def test_public_activity_is_redacted_and_obeys_project_visibility(client):
+    from app.database import SessionLocal
+    from app.models.project import Project
+    from app.models.repository import RepoCommit, Repository
+
+    uid, token = _make_user()
+    project_id = _make_project_with_owner(uid)
+    owner = {"Authorization": f"Bearer {token}"}
+    _, stranger = _make_user()
+    marker = "withheld@example.com"
+    with SessionLocal() as db:
+        pid = db.get(Project, project_id).proposed_by_participant_id
+        repo = Repository(
+            project_id=project_id,
+            url=_REPO_URL,
+            host="github",
+            owner="example",
+            repo="garden",
+            last_polled_at=datetime.utcnow(),
+            polling_error=marker,
+        )
+        db.add(repo)
+        db.flush()
+        rid = repo.id
+        db.add(
+            RepoCommit(
+                repository_id=rid,
+                sha="1234567890",
+                message=marker,
+                author_name=marker,
+                author_login=marker,
+                author_profile_url=marker,
+                author_avatar_url=marker,
+                committed_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+    path = f"/api/projects/{project_id}/repos"
+    feed = f"/api/feed/participant/{pid}"
+    assert marker in (await client.get(path, headers=owner)).text
+    for url in (path, feed):
+        response = await client.get(url)
+        assert response.status_code == 200
+        assert "1234567" in response.text
+        assert marker not in response.text
+    with patch("app.routers.repos.repo_service.fetch_github", new=AsyncMock()) as fetch:
+        refresh = f"{path}/{rid}/refresh"
+        assert (
+            await client.post(refresh, headers={"Authorization": f"Bearer {stranger}"})
+        ).status_code == 403
+        _reset_event("FROZEN")
+        assert (await client.get(path, headers=owner)).json()["can_edit"] is False
+        assert (await client.post(refresh, headers=owner)).status_code == 409
+        assert (await client.delete(f"{path}/{rid}", headers=owner)).status_code == 409
+        assert (
+            await client.post(path, headers=owner, json={"url": _REPO_URL + "-2"})
+        ).status_code == 409
+        fetch.assert_not_called()
+    with SessionLocal() as db:
+        db.get(Project, project_id).status = "rejected"
+        db.commit()
+    assert (await client.get(path)).status_code == 404
+    assert (await client.get(feed)).json() == []
+
+
+async def test_nonpublic_repository_metadata_is_never_cached(client):
+    from app.database import SessionLocal
+    from app.models.repository import RepoCommit, Repository
+    from app.services.repos import fetch_github
+
+    uid, _ = _make_user()
+    with SessionLocal() as db:
+        repo = Repository(
+            project_id=_make_project_with_owner(uid),
+            url=_REPO_URL,
+            host="github",
+            owner="example",
+            repo="garden",
+            description="old cached description",
+        )
+        db.add(repo)
+        db.flush()
+        db.add(
+            RepoCommit(
+                repository_id=repo.id,
+                sha="stale",
+                message="past",
+                author_name="author",
+                committed_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+        with patch(
+            "app.services.repos._gh_get",
+            new=AsyncMock(
+                return_value={
+                    "private": True,
+                    "description": "unpublished",
+                }
+            ),
+        ) as fetch:
+            await fetch_github(repo, db)
+            fetch.assert_awaited_once()
+        assert repo.description is None
+        assert repo.polling_error
+        assert db.query(RepoCommit).filter_by(repository_id=repo.id).count() == 0

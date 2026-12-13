@@ -46,6 +46,44 @@ def _admin_token() -> str:
 # ============================================================================ #
 # Limiter unit
 # ============================================================================ #
+async def test_thirty_visitors_can_read_the_event_then_apply(tmp_path, monkeypatch):
+    from app.config import settings
+    from tests.event_site import isolated_event
+
+    monkeypatch.setattr(settings, "enable_rate_limit", True)
+    paths = [
+        "/api/event",
+        "/api/projects",
+        "/api/participants",
+        "/api/tracks",
+        "/api/phases",
+        "/api/leaderboard",
+        "/api/teams",
+    ]
+    async with isolated_event(tmp_path) as site:
+        for _ in range(30):
+            for path in paths:
+                response = await site.client.get(path)
+                assert response.status_code == 200, path
+            assert await site.petition("New attendee")
+
+
+async def test_full_read_bucket_does_not_block_writes():
+    from app.middleware.rate_limit import RateLimitMiddleware
+
+    app = FastAPI()
+    app.add_middleware(RateLimitMiddleware, public_limit=(1, 60), public_write_limit=(1, 60))
+
+    @app.api_route("/api/resource", methods=["GET", "POST"])
+    def resource():
+        return {"ok": True}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for method in ("GET", "POST"):
+            assert (await client.request(method, "/api/resource")).status_code == 200
+            assert (await client.request(method, "/api/resource")).status_code == 429
+
+
 class TestSlidingWindow:
     def test_allows_then_denies(self):
         from app.middleware.rate_limit import SlidingWindowRateLimiter
