@@ -129,6 +129,6 @@ def active_score(db: Session, submission_id: str) -> Score | None:
     return (
         db.query(Score)
         .filter(Score.submission_id == submission_id)
-        .order_by(Score.scored_at.desc().nullslast())
+        .order_by(Score.scored_at.desc().nullslast(), Score.id.desc())
         .first()
     )

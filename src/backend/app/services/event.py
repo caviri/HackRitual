@@ -21,8 +21,10 @@ from fastapi import Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import get_db
+from app.database import get_db, reserve_write
 from app.models.event import Event
+from app.models.phase import Phase
+from app.schemas.event import ActionWindow
 
 # --------------------------------------------------------------------------- #
 # State machine
@@ -46,11 +48,14 @@ REOPEN = ("FROZEN", "OPEN")
 # --------------------------------------------------------------------------- #
 DEFAULT_CONFIG: dict = {
     "registration_open": True,
+    "action_phases": {},
+    "event_capacity": 0,
+    "team_capacity": 0,
     "submission_limit_per_participant": 10,
     "submission_limit_window_hours": 24,
     "leaderboard_mode": "best",  # best | latest
-    "agent_policy": "allowed",   # allowed | forbidden
-    "auto_score": True,          # run the default scorer on submission create
+    "agent_policy": "allowed",  # allowed | forbidden
+    "auto_score": True,  # run the default scorer on submission create
     "tracks": [],
 }
 
@@ -80,6 +85,23 @@ def dump_config(config: dict) -> str:
 # --------------------------------------------------------------------------- #
 # Event access
 # --------------------------------------------------------------------------- #
+def ensure_event(db: Session) -> Event:
+    """Seed the configured event with UTC instants, preserving existing organizer edits."""
+    event = db.get(Event, settings.event_id)
+    if event is None:
+        event = Event(
+            id=settings.event_id,
+            title=settings.event_title,
+            type=settings.event_type,
+            state="DRAFT",
+            start_at=utc(settings.event_start),
+            end_at=utc(settings.event_end),
+        )
+        db.add(event)
+        db.flush()
+    return event
+
+
 def get_event(db: Session) -> Event:
     """
     Fetch the singleton event.
@@ -95,6 +117,101 @@ def get_event(db: Session) -> Event:
             status.HTTP_503_SERVICE_UNAVAILABLE, "event not seeded"
         )
     return event
+
+
+def event_for_write(db: Session) -> Event:
+    """Read the latest state only after acquiring the SQLite write lock."""
+    reserve_write(db)
+    event = db.get(Event, settings.event_id, populate_existing=True)
+    if event is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "event not seeded")
+    return event
+
+
+def utc(value: datetime) -> datetime:
+    """SQLite timestamps are naive UTC. Inputs with an offset represent instants."""
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def is_gathering(event: Event, now: datetime | None = None) -> bool:
+    """The event still accepts participants, independent of the public switch."""
+    return event.state in {"DRAFT", "OPEN"} and (
+        not settings.auto_transitions or utc(now or datetime.now(UTC)) < utc(event.end_at)
+    )
+
+
+def action_windows(db: Session, event: Event) -> dict[str, ActionWindow]:
+    """The deadline shown by the client is also the one used for writes."""
+    config = load_config(event)
+    windows = {}
+    for action, phase_id in config["action_phases"].items():
+        phase = db.get(Phase, phase_id)
+        if not phase or phase.event_id != event.id:
+            continue
+        extra = config.get("extensions", {}).get(action)
+        windows[action] = ActionWindow(
+            phase_id=phase.id,
+            starts_at=utc(phase.starts_at) if phase.starts_at else None,
+            ends_at=utc(phase.ends_at) if phase.ends_at else None,
+            extended_until=utc(datetime.fromisoformat(extra)) if extra else None,
+        )
+    return windows
+
+
+def event_actions(
+    db: Session,
+    event: Event,
+    *,
+    now: datetime | None = None,
+    windows: dict[str, ActionWindow] | None = None,
+) -> dict[str, bool]:
+    """Apply optional half-open phase windows within the lifecycle and manual switch."""
+    config = load_config(event)
+    now = utc(now or datetime.now(UTC))
+    gathering = is_gathering(event, now)
+    actions = {
+        "register": gathering and bool(config["registration_open"]),
+        "teams": gathering,
+        "propose": gathering,
+        "submit": event.state == "OPEN" and gathering,
+    }
+    if windows is None:
+        windows = action_windows(db, event)
+    for action in config["action_phases"]:
+        window = windows.get(action)
+        if not window:
+            actions[action] = False
+            continue
+        end = window.extended_until or window.ends_at
+        actions[action] = (
+            actions[action]
+            and (window.starts_at is None or window.starts_at <= now)
+            and (end is None or now < end)
+        )
+    return actions
+
+
+def update_action_phases(db: Session, event: Event, config: dict, bindings: dict) -> None:
+    for phase_id in bindings.values():
+        phase = db.get(Phase, phase_id)
+        if not phase or phase.event_id != event.id:
+            raise HTTPException(422, "Select an existing phase from this event.")
+        if not phase.starts_at and not phase.ends_at:
+            raise HTTPException(422, "Set a start or an end before using this phase.")
+    config["extensions"] = {
+        key: until
+        for key, until in config.get("extensions", {}).items()
+        if key in bindings and bindings[key] == config["action_phases"].get(key)
+    }
+
+
+def require_registration(db: Session) -> None:
+    if not event_actions(db, event_for_write(db))["register"]:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Registration is closed.")
+
+
+def require_scoring(db: Session) -> None:
+    EventGuard(event_for_write(db).state).require_state("OPEN", "FROZEN")
 
 
 # --------------------------------------------------------------------------- #

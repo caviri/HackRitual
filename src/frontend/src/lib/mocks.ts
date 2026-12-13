@@ -872,7 +872,7 @@ const ARCHIVED: StageData = {
     { ts: '18:30:04', actor: 'system', verb: 'manifest:', object: '64 participants · 21 projects · 47 submissions' },
     { ts: '18:30:06', actor: 'system', verb: 'manifest:', object: '31 uploads · 12 portraits · 5 verdicts' },
     { ts: '18:30:11', actor: 'system', verb: 'audit log frozen at', object: '1,403 entries' },
-    { ts: '18:30:18', actor: 'system', verb: 'emails reduced to one-way hashes (public export)' },
+    { ts: '18:30:18', actor: 'system', verb: 'contact details omitted from public export' },
     { ts: '18:30:30', actor: 'system', verb: 'database set read-only' },
     { ts: '18:30:45', actor: 'tomas.k', verb: 'took the artefact', tone: 'warm' },
     { ts: '18:31:00', actor: 'system', verb: 'awaiting dispel' },

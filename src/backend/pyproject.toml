@@ -2,7 +2,7 @@
 name = "hackritual"
 version = "0.1.0"
 description = "An easy-to-summon platform for ritualised collaborative invention."
-readme = "../../README.md"
+readme = { text = "HackRitual event server and command line tools.", content-type = "text/plain" }
 requires-python = ">=3.11"
 license = { text = "MIT" }
 keywords = ["hackathon", "event", "platform", "fastapi"]
@@ -32,7 +32,10 @@ dependencies = [
   "python-multipart==0.0.12",
   "python-dotenv==1.0.1",
   # Scaffold companion (YAML frontmatter parsing for kanban tickets)
-  "pyyaml>=6.0",
+  "pyyaml==6.0.3",
+  "email-validator==2.2.0",
+  "httpx==0.28.1",
+  "wasmtime==25.0.0",
   # Image processing (server-side dither/halftone for uploads)
   "pillow==10.4.0",
 ]
@@ -41,7 +44,7 @@ dependencies = [
 dev = [
   "pytest==8.3.4",
   "pytest-asyncio==0.24.0",
-  "httpx==0.28.1",
+  "ruff==0.17.7",
   "anyio==4.7.0",
 ]
 # Install with `uv sync --extra mcp` to run scripts/hackritual_mcp.py — an

@@ -31,6 +31,7 @@ from app.schemas.export import (
     ExportGenerateResponse,
     ExportPreviewResponse,
     ExportRequest,
+    RedactionMode,
 )
 from app.services import export_bundle, github_push, task_queue
 from app.services.audit import log_action
@@ -48,6 +49,7 @@ router = APIRouter(prefix="/api/export", tags=["export"])
 def export_zip(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
+    _primary: None = Depends(require_primary_db),
 ) -> Response:
     event = db.get(Event, settings.event_id) or db.query(Event).first()
     if event is None:
@@ -64,6 +66,7 @@ def export_zip(
         headers={
             "Content-Disposition": f'attachment; filename="hackritual-{event.id}.zip"',
             "Content-Length": str(len(payload)),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -124,7 +127,7 @@ def _export_dir() -> str:
 
 @admin_export_router.get("/preview", response_model=ExportPreviewResponse)
 def export_preview(
-    redaction_mode: str = "public",
+    redaction_mode: RedactionMode = "public",
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
 ) -> ExportPreviewResponse:
@@ -160,6 +163,7 @@ def generate_export(
         "path": path,
         "size": len(payload),
         "mode": body.redaction_mode,
+        "include_audit": body.include_audit,
         "created_at": datetime.now(UTC).isoformat(),
     }
     return ExportGenerateResponse(
@@ -184,6 +188,7 @@ def download_export(
         record["path"],
         media_type="application/zip",
         filename=f"hackritual-export-{export_id}.zip",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -203,10 +208,14 @@ def push_github(
     admin: User = Depends(require_admin),
     _primary: None = Depends(require_primary_db),
 ) -> dict:
-    """Queue an async push of the export (JSON + static site) to GitHub."""
+    """Queue publication of a public JSON export and static site to GitHub."""
     record = _EXPORTS.get(export_id)
     if record is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "export not found")
+    if record["mode"] != "public":
+        raise HTTPException(
+            409, "Only public exports can be published. Private exports are download-only."
+        )
     if not settings.github_export_repo or not settings.github_token:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -221,6 +230,7 @@ def push_github(
         payload={
             "export_id": export_id,
             "redaction_mode": record["mode"],
+            "include_audit": record["include_audit"],
             "branch": branch,
             "commit_message": body.commit_message,
         },

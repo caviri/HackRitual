@@ -1,15 +1,8 @@
-"""
-Full autonomous hackathon test — against the LIVE production server.
+"""Rehearse a complete event against a disposable production container.
 
-Runs inside the running `app` container and drives the real uvicorn instance over
-HTTP (http://localhost:7860) with the whole production stack active: migrations,
-the queue worker, the rate-limit middleware, the static frontend.
-
-Reuses the ritual orchestrator (admin + human participants + an autonomous agent)
-and adds production-only checks: rate-limit headers, the async worker draining the
-queue, the health probe, and the admin dashboard/metrics.
-
-    docker compose exec -T -w /app/backend app python scripts/live_hackathon.py
+Run tools/tests/check_image.sh from the repository root. This script uses the
+container's own database, worker, rate limits, migrations and HTTP endpoints.
+It refuses to start unless both sides identify a fresh test event.
 """
 
 from __future__ import annotations
@@ -19,9 +12,11 @@ import sys
 
 from httpx import AsyncClient
 
-from app.services.ritual_sim import PHASES, Ritual, _ensure_event
+from app.config import settings
+from app.services.ritual_sim import PHASES, Ritual
 
-BASE = "http://localhost:7860"
+BASE = "http://127.0.0.1:7860"
+TEST_EVENT = "hackritual-live-test"
 
 _results: list[tuple[bool, str]] = []
 
@@ -47,9 +42,26 @@ async def wait_for_health(client: AsyncClient, tries: int = 30) -> dict:
     raise RuntimeError("server never became healthy")
 
 
+async def check_worker(client: AsyncClient, admin: dict) -> None:
+    """Exercise the real worker while automatic and manual judging are legal."""
+    rescore = await client.post("/api/admin/scoring/rescore-all", headers=admin)
+    queued = rescore.raise_for_status().json()["queued"]
+    check(queued >= 1, f"rescore-all enqueued tasks ({queued})")
+    for _ in range(30):
+        status = (
+            (await client.get("/api/admin/queue/status", headers=admin)).raise_for_status().json()
+        )
+        if not status["queued"] and not status["running"] and status["done"] >= queued:
+            check(True, "worker drained the scoring queue")
+            return
+        await asyncio.sleep(1)
+    raise RuntimeError("The worker did not complete the scoring queue.")
+
+
 async def main() -> int:
     print("\n=== HackRitual — full autonomous hackathon test (LIVE) ===\n")
-    _ensure_event(fresh=True)  # reset the live event to DRAFT
+    if settings.event_id != TEST_EVENT or settings.demo_stages:
+        raise RuntimeError("Run the rehearsal in a disposable test container.")
 
     async with AsyncClient(base_url=BASE, timeout=30) as client:
         # ── Infrastructure ────────────────────────────────────────────────
@@ -57,7 +69,10 @@ async def main() -> int:
         health = await wait_for_health(client)
         check(health.get("status") == "ok", "health endpoint returns ok")
         check(health.get("db_ok") is True, "database reachable (migrated)")
-        check(health.get("event_id") == "hackritual-live-test", "correct event seeded")
+        if health.get("event_id") != TEST_EVENT or health.get("event_state") != "DRAFT":
+            raise RuntimeError("Refusing to write to an existing event.")
+        home = await client.get("/")
+        check(home.status_code == 200 and "<main" in home.text, "static frontend is served")
 
         ev = await client.get("/api/event")
         check(
@@ -72,6 +87,8 @@ async def main() -> int:
         for title, method in PHASES:
             say(f"\n  ── {title} ──")
             await getattr(rite, method)()
+            if method == "phase_freeze":
+                await check_worker(client, rite.admin_headers)
         await rite.chronicle()
         rep = rite.report
         rep.final_state = rep.states_visited[-1] if rep.states_visited else ""
@@ -89,27 +106,14 @@ async def main() -> int:
         check(rep.leaderboard_entries >= 1, "leaderboard ranked the offerings")
         check(rep.scores_overridden >= 1 and rep.top_score >= 95.0, "admin score override applied")
         check(rep.export_files >= 6, f"export artefact built ({rep.export_files} files)")
-        check(rep.emails_sent >= 4, f"notices dispatched ({rep.emails_sent})")
         check(rep.wards_held >= 4, f"state-machine wards held ({rep.wards_held})")
         check(rep.audit_entries >= 5, f"audit log inscribed ({rep.audit_entries})")
 
-        # ── Async worker (production-only) ─────────────────────────────────
-        print("\n· Async task queue + worker")
         admin = rite.admin_headers
         rescore = await client.post("/api/admin/scoring/rescore-all", headers=admin)
-        queued = rescore.json().get("queued", 0) if rescore.status_code == 200 else 0
-        check(queued >= 1, f"rescore-all enqueued tasks ({queued})")
-
-        drained = False
-        for _ in range(30):
-            await asyncio.sleep(1)
-            st = await client.get("/api/admin/queue/status", headers=admin)
-            if st.status_code == 200:
-                s = st.json()
-                if s.get("queued", 0) == 0 and s.get("running", 0) == 0 and s.get("done", 0) >= queued:
-                    drained = True
-                    break
-        check(drained, "worker drained the queue (tasks processed to done)")
+        check(rescore.status_code == 409, "archived scores reject queued changes")
+        standings = (await client.get("/api/leaderboard")).raise_for_status().json()
+        check(standings["entries"][0]["score"] == rep.top_score, "the sealed verdict is unchanged")
 
         # ── Metrics dashboard ──────────────────────────────────────────────
         print("\n· Metrics")

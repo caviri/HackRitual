@@ -2,16 +2,18 @@
 
 import { useEffect, useState } from 'react';
 import { THEMES, ThemeId, applyTheme, readTheme } from '../lib/theme';
+import { usePreset } from '../lib/use-preset';
 
 export function ThemeSwitcher() {
+  const preset = usePreset();
   const [theme, setTheme] = useState<ThemeId>('hacker-solarpunk');
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
-    const t = readTheme();
+    const t = readTheme(preset?.theme);
     setTheme(t);
-    applyTheme(t);
-  }, []);
+    applyTheme(t, false);
+  }, [preset?.theme]);
 
   function choose(id: ThemeId) {
     setTheme(id);

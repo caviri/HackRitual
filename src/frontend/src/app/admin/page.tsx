@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { PageHeader } from '../../components/page-header';
+import { BackupPanel } from '../../components/backup-panel';
 import { DitheredImage } from '../../components/dithered-image';
 import {
   IMAGE_EFFECTS,
@@ -10,38 +11,43 @@ import {
   readSettings,
   writeSettings,
 } from '../../lib/settings';
-import { useStage } from '../../lib/use-stage';
+import { useEvent } from '../../lib/use-stage';
+import { displayInstant, isoToLocal, localToIso } from '../../lib/time';
+import { formError } from '../../components/event-form';
+import { EventRules } from '../../components/event-rules';
 import {
   api,
-  ApiError,
+  STATIC_DEMO,
   type EventDTO,
   type EventState,
   type ProjectDTO,
   type SubmissionDTO,
   type TrackDTO,
   type PhaseDTO,
-  type ParticipantDTO,
+  type AdminRosterDTO,
   type AdminDashboardDTO,
   type AdminAuditEntryDTO,
 } from '../../lib/api';
 
 const STATE_TRANSITIONS: Record<
   string,
-  { label: string; to: string; tone: 'primary' | 'warm' | 'accent' | 'danger' }[]
+  { label: string; to: EventState; tone: 'primary' | 'warm' | 'accent' | 'danger' }[]
 > = {
   DRAFT: [{ label: 'open the gates', to: 'OPEN', tone: 'primary' }],
   OPEN: [{ label: 'seal the forge', to: 'FROZEN', tone: 'warm' }],
-  FROZEN: [{ label: 'inscribe the verdict', to: 'FINAL', tone: 'accent' }],
+  FROZEN: [
+    { label: 'inscribe the verdict', to: 'FINAL', tone: 'accent' },
+    { label: 'reopen the forge', to: 'OPEN', tone: 'danger' },
+  ],
   FINAL: [{ label: 'seal the record', to: 'ARCHIVED', tone: 'primary' }],
   ARCHIVED: [],
 };
 
 export default function AdminPage() {
-  const data = useStage();
+  const { event, stage, changed, refresh, can } = useEvent();
   const [effect, setEffect] = useState<ImageEffect>('dither');
-  const [event, setEvent] = useState<EventDTO | null>(null);
   const [projects, setProjects] = useState<ProjectDTO[]>([]);
-  const [participants, setParticipants] = useState<ParticipantDTO[]>([]);
+  const [counts, setCounts] = useState<AdminRosterDTO['totals']>();
   const [submissions, setSubmissions] = useState<SubmissionDTO[]>([]);
   const [tracks, setTracks] = useState<TrackDTO[]>([]);
   const [phases, setPhases] = useState<PhaseDTO[]>([]);
@@ -52,18 +58,21 @@ export default function AdminPage() {
   const [dash, setDash] = useState<AdminDashboardDTO | null>(null);
   const [audit, setAudit] = useState<AdminAuditEntryDTO[]>([]);
 
-  useEffect(() => {
-    setEffect(readSettings().imageEffect);
-    void Promise.all([
-      api.event().then(setEvent),
+  async function loadDashboard() {
+    await Promise.all([
       api.projects().then(setProjects),
-      api.participants().then(setParticipants),
+      api.adminRoster().then((r) => setCounts(r.totals)).catch(() => setCounts(undefined)),
       api.submissions().then(setSubmissions),
       api.tracks().then(setTracks),
       api.phases().then(setPhases),
       api.adminDashboard().then(setDash),
       api.adminAudit({ per_page: 8 }).then((p) => setAudit(p?.entries ?? [])),
     ]);
+  }
+
+  useEffect(() => {
+    setEffect(readSettings().imageEffect);
+    void loadDashboard();
   }, []);
 
   function chooseEffect(id: ImageEffect) {
@@ -71,42 +80,64 @@ export default function AdminPage() {
     writeSettings({ imageEffect: id });
   }
 
-  async function doTransition(to: string) {
-    if (!confirm(`Transition the event to ${to}? Irreversible.`)) return;
+  async function doTransition(to: EventState) {
+    if (!event || busy) return;
+    const reopen = event.state === 'FROZEN' && to === 'OPEN';
+    const question = reopen
+      ? 'Reopen the forge? Participants can change submissions again within the event window.'
+      : `Transition the event to ${to}?`;
+    if (!confirm(question)) return;
     setBusy(true);
+    setFlash(null);
     try {
-      const res = await api.transitionState(to as EventState);
-      // The transition response carries only the new state; refresh the full
-      // event record so the rest of the console (config, timestamps) stays true.
-      const refreshed = await api.event();
-      setEvent(refreshed ?? ({ ...event, state: res.state } as EventDTO));
-      setFlash(`the ritual moved to ${res.state}.`);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setFlash(`transition failed: ${err.body || err.status}`);
-      } else {
-        setFlash(`transition failed: ${String(err)}`);
-      }
+      const res = await api.transitionState(to, undefined, reopen);
+      if (res?.state !== to || res.id !== event.id) throw new Error('Invalid transition receipt');
+      // The action flags belong to the previous state. Refresh them with the
+      // event and fetch fresh roll-ups without letting metrics set the state.
+      changed({ ...event, state: to, actions: undefined });
+      setFlash(`The ritual moved to ${to}.`);
+    } catch (error) {
+      setFlash(formError(error));
     } finally {
+      await Promise.all([refresh(), loadDashboard()]);
       setBusy(false);
     }
   }
 
-  const stateLive = dash?.event.state ?? event?.state ?? data.state;
+  async function toggleRegistration() {
+    if (!event || busy) return;
+    const open = !event.config.registration_open;
+    setBusy(true);
+    setFlash(null);
+    try {
+      const updated = await api.updateEventConfig({ registration_open: open });
+      if (updated?.config?.registration_open !== open) throw new Error('Invalid registration receipt');
+      changed(updated);
+      setFlash(open ? 'Registration enabled for its scheduled window.' : 'Registration closed. Existing keys still work.');
+    } catch (error) {
+      setFlash(formError(error));
+      await refresh();
+    } finally {
+      await loadDashboard();
+      setBusy(false);
+    }
+  }
+
+  const stateLive = STATIC_DEMO ? stage.state : event?.state ?? (event === null ? 'unavailable' : 'loading');
+  function onSaved(updated: EventDTO) {
+    changed(updated);
+    void loadDashboard();
+  }
   const proposedCount = projects.filter((p) => p.status === 'proposed').length;
   const approvedCount = projects.filter((p) => p.status === 'approved').length;
   const finalSubs = submissions.filter((s) => s.status === 'final').length;
   const draftSubs = submissions.filter((s) => s.status === 'draft').length;
-  const waitlist = (participants as ParticipantDTO[]).filter(
-    (p) => p.is_waiting,
-  ).length;
 
   // Prefer the server roll-up; fall back to client-side counts in demo mode.
   const m = dash?.metrics;
-  const participantsCount = m?.participants_total ?? participants.length;
+  const participantsCount = m?.participants_total ?? '—';
   const submissionsCount = m?.submissions_total ?? submissions.length;
-  const agentsCount =
-    m?.active_agents ?? participants.filter((p) => p.type === 'agent').length;
+  const agentsCount = m?.active_agents ?? counts?.agents;
 
   return (
     <>
@@ -114,7 +145,7 @@ export default function AdminPage() {
         prompt="ritual.admin()"
         title="Admin console"
         subtitle="The keeper's view of the ritual. Move the state machine. Approve proposals. Mint agents."
-        chip={`state: ${stateLive}`}
+        chip={event ? `ends ${displayInstant(event.end)}` : stateLive}
       />
 
       {/* ───── headline stats strip ───── */}
@@ -122,7 +153,7 @@ export default function AdminPage() {
         <div className="mx-auto w-full max-w-6xl px-6 py-6 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
           <Stat label="state" value={stateLive} tone="primary" />
           <Stat label="participants" value={String(participantsCount)} />
-          <Stat label="waitlist" value={String(waitlist)} tone="warm" />
+          <Stat label="waitlist" value={String(counts?.waiting ?? '—')} tone="warm" />
           <Stat label="projects" value={String(projects.length)} />
           <Stat
             label="proposed"
@@ -141,7 +172,7 @@ export default function AdminPage() {
                 value={String(m.scoring_queue_depth)}
                 tone={m.scoring_queue_depth > 0 ? 'warm' : 'muted'}
               />
-              <Stat label="active agents" value={String(agentsCount)} tone="accent" />
+              <Stat label="active agents" value={String(agentsCount ?? '—')} tone="accent" />
             </>
           )}
         </div>
@@ -159,10 +190,13 @@ export default function AdminPage() {
               The ritual is in {stateLive}.
             </p>
             <p className="text-fg-muted text-[0.95rem] leading-relaxed mb-6">
-              Each transition is irreversible. The audit log records who moved
-              the state and when.
+              The audit log records each change. A frozen event can reopen until the verdict is inscribed.
+              {event?.auto_transitions && ' Automatic transitions are enabled. The end time is binding.'}
             </p>
             <div className="flex flex-wrap gap-3 items-center">
+              {event === null && (
+                <button className="btn" onClick={refresh}>Retry event</button>
+              )}
               {(STATE_TRANSITIONS[stateLive] ?? []).length === 0 ? (
                 <p className="font-mono text-[0.78rem] text-fg-muted">
                   ▒ no forward transitions available from this state
@@ -172,7 +206,7 @@ export default function AdminPage() {
                   <button
                     key={t.to}
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !event}
                     onClick={() => doTransition(t.to)}
                     className={`btn ${t.tone === 'danger' ? '!border-danger !text-danger' : ''}`}
                   >
@@ -181,14 +215,36 @@ export default function AdminPage() {
                   </button>
                 ))
               )}
-              {flash && (
-                <span className="font-mono text-[0.78rem] text-warm ml-2">▸ {flash}</span>
-              )}
             </div>
+            {event && (
+              <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-rule pt-5">
+                <p className="font-mono text-[0.8rem]">
+                  Registration is {can('register') ? 'open' : 'closed'}.
+                    {event.config.registration_open && !can('register') && (stateLive === 'DRAFT' || stateLive === 'OPEN') &&
+                      ' The switch is enabled outside its scheduled window.'}
+                </p>
+                {(stateLive === 'DRAFT' || stateLive === 'OPEN') && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={toggleRegistration}
+                    className="btn btn-ghost"
+                  >
+                    {event.config.registration_open ? 'close registration' : 'open registration'}
+                  </button>
+                )}
+              </div>
+            )}
+            {flash && (
+              <p role="status" className="font-mono text-[0.78rem] text-warm mt-4">▸ {flash}</p>
+            )}
           </article>
 
           {/* event identity */}
-          <EventMetaCard event={event} onSaved={setEvent} />
+          <EventMetaCard event={event} busy={busy} setBusy={setBusy} onSaved={onSaved} />
+          {event && (
+            <EventRules event={event} phases={phases} busy={busy} setBusy={setBusy} onSaved={onSaved} />
+          )}
 
           {/* awaiting your action */}
           <article>
@@ -206,7 +262,7 @@ export default function AdminPage() {
               />
               <ActionCard
                 title="agents"
-                count={participants.filter((p) => p.type === 'agent').length}
+                count={agentsCount ?? 0}
                 blurb="mint API keys for autonomous participants"
                 href="/admin/agents/"
                 tone="primary"
@@ -296,6 +352,7 @@ export default function AdminPage() {
                   )}
                 </Link>
               </li>
+              <li><Link href="/admin/roster/" className="text-fg-muted hover:text-primary">▸ roster and hand-ins</Link></li>
               <li><Link href="/admin/agents/" className="text-fg-muted hover:text-primary">▸ agents</Link></li>
               <li><Link href="/admin/tracks/" className="text-fg-muted hover:text-primary">▸ tracks</Link></li>
               <li><Link href="/admin/phases/" className="text-fg-muted hover:text-primary">▸ phases</Link></li>
@@ -333,10 +390,10 @@ export default function AdminPage() {
               counts
             </p>
             <ul className="font-mono text-[0.82rem] space-y-2">
-              <li><span className="text-fg-dim">in        </span><span className="text-fg tabular-nums">{participants.length}</span></li>
-              <li><span className="text-fg-dim">wait      </span><span className="text-warm tabular-nums">{waitlist}</span></li>
-              <li><span className="text-fg-dim">teams     </span><span className="text-fg tabular-nums">{participants.filter((p) => p.type === 'team').length}</span></li>
-              <li><span className="text-fg-dim">agents    </span><span className="text-accent tabular-nums">{participants.filter((p) => p.type === 'agent').length}</span></li>
+              <li><span className="text-fg-dim">confirmed people </span><span className="text-fg tabular-nums">{counts?.confirmed ?? '—'}</span></li>
+              <li><span className="text-fg-dim">waiting people </span><span className="text-warm tabular-nums">{counts?.waiting ?? '—'}</span></li>
+              <li><span className="text-fg-dim">teams     </span><span className="text-fg tabular-nums">{counts?.teams ?? '—'}</span></li>
+              <li><span className="text-fg-dim">agents    </span><span className="text-accent tabular-nums">{counts?.agents ?? '—'}</span></li>
               <li><span className="text-fg-dim">proposed  </span><span className="text-fg tabular-nums">{proposedCount}</span></li>
               <li><span className="text-fg-dim">approved  </span><span className="text-fg tabular-nums">{approvedCount}</span></li>
               <li><span className="text-fg-dim">final subs</span><span className="text-primary tabular-nums">{finalSubs}</span></li>
@@ -362,14 +419,7 @@ export default function AdminPage() {
                       .map(([k, v]) => `${k.replace('_created', '')}=${v}`)
                       .join(' · ') || 'nothing new (already seeded)'}`,
                   );
-                  // reload the lists so the tables update
-                  void Promise.all([
-                    api.projects().then(setProjects),
-                    api.participants().then(setParticipants),
-                    api.submissions().then(setSubmissions),
-                    api.tracks().then(setTracks),
-                    api.phases().then(setPhases),
-                  ]);
+                  await loadDashboard();
                 } catch (err) {
                   setFlash(`seed failed: ${String(err)}`);
                 } finally {
@@ -385,6 +435,8 @@ export default function AdminPage() {
               participants · projects · submissions.
             </p>
           </div>
+
+          {!STATIC_DEMO && <BackupPanel />}
 
           <div className="ascii-frame p-5">
             <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-3">
@@ -410,9 +462,9 @@ export default function AdminPage() {
             </a>
           </div>
 
-          <div className="ascii-frame p-5">
+          {(stateLive === 'FINAL' || stateLive === 'ARCHIVED') && <div className="ascii-frame p-5">
             <p className="font-mono text-[0.7rem] uppercase tracking-widest text-fg-dim mb-3">
-              backup · full bundle
+              private final export
             </p>
             <p className="font-mono text-[0.7rem] text-fg-dim leading-relaxed mb-3">
               SQLite snapshot · all uploads · audit log · showcase files · manifest
@@ -424,7 +476,7 @@ export default function AdminPage() {
             >
               ⎘ download bundle.zip
             </a>
-          </div>
+          </div>}
         </aside>
       </section>
     </>
@@ -434,45 +486,42 @@ export default function AdminPage() {
 function EventMetaCard({
   event,
   onSaved,
+  busy,
+  setBusy,
 }: {
-  event: EventDTO | null;
+  event: EventDTO | null | undefined;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
   onSaved: (e: EventDTO) => void;
 }) {
   const [title, setTitle] = useState('');
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
-  const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-
-  // datetime-local wants "YYYY-MM-DDTHH:MM"
-  const toLocal = (iso?: string | null) => (iso ? iso.slice(0, 16) : '');
 
   useEffect(() => {
     if (!event) return;
-    const e = event as unknown as { title: string; start?: string; end?: string; start_at?: string; end_at?: string };
-    setTitle(e.title ?? '');
-    setStart(toLocal(e.start ?? e.start_at));
-    setEnd(toLocal(e.end ?? e.end_at));
-  }, [event]);
+    setTitle(event.title);
+    setStart(isoToLocal(event.start));
+    setEnd(isoToLocal(event.end));
+  }, [event?.id, event?.title, event?.start, event?.end]);
 
   async function save(ev: React.FormEvent) {
     ev.preventDefault();
+    if (!event || busy) return;
     setBusy(true);
     setNote(null);
     try {
       const updated = await api.updateEventMeta({
-        title: title.trim() || undefined,
-        start: start || undefined,
-        end: end || undefined,
+        title: title.trim(),
+        start: start === isoToLocal(event.start) ? undefined : localToIso(start) ?? undefined,
+        end: end === isoToLocal(event.end) ? undefined : localToIso(end) ?? undefined,
       });
+      if (updated?.id !== event.id || !updated.start || !updated.end) throw new Error('Invalid event receipt');
       onSaved(updated);
       setNote('inscribed.');
     } catch (err) {
-      if (err instanceof ApiError) {
-        setNote(`save failed: ${err.body || err.status}`);
-      } else {
-        setNote(`save failed: ${String(err)}`);
-      }
+      setNote(formError(err));
     } finally {
       setBusy(false);
     }
@@ -489,7 +538,7 @@ function EventMetaCard({
       <p className="text-fg-muted text-[0.95rem] leading-relaxed mb-6">
         The env vars only seed these on first boot — from here on, this card
         owns the title and dates shown across the site (and used by
-        auto-transitions, if enabled).
+        auto-transitions, if enabled). Times use your browser’s local zone{event ? ` (${Intl.DateTimeFormat().resolvedOptions().timeZone})` : ''}.
       </p>
       <form onSubmit={save} className="grid gap-4 sm:grid-cols-2">
         <label className="block sm:col-span-2">
@@ -500,6 +549,7 @@ function EventMetaCard({
             type="text"
             required
             maxLength={200}
+            disabled={busy || !event}
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             className="mt-2 w-full bg-bg-elev border border-rule text-fg font-mono px-3 py-2.5 outline-none focus:border-primary transition-colors"
@@ -511,6 +561,8 @@ function EventMetaCard({
           </span>
           <input
             type="datetime-local"
+            required
+            disabled={busy || !event}
             value={start}
             onChange={(e) => setStart(e.target.value)}
             className="mt-2 w-full bg-bg-elev border border-rule text-fg font-mono px-3 py-2.5 outline-none focus:border-primary transition-colors"
@@ -522,13 +574,15 @@ function EventMetaCard({
           </span>
           <input
             type="datetime-local"
+            required
+            disabled={busy || !event}
             value={end}
             onChange={(e) => setEnd(e.target.value)}
             className="mt-2 w-full bg-bg-elev border border-rule text-fg font-mono px-3 py-2.5 outline-none focus:border-primary transition-colors"
           />
         </label>
         <div className="sm:col-span-2 flex items-center gap-3">
-          <button type="submit" className="btn" disabled={busy}>
+          <button type="submit" className="btn" disabled={busy || !event || !title.trim()}>
             {busy ? 'inscribing…' : '◆ save event identity'}
           </button>
           {note && <span className="font-mono text-[0.78rem] text-warm">▸ {note}</span>}

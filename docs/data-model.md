@@ -96,7 +96,10 @@ Holds the one event this container serves. Created at startup from env vars
 ### `users`
 
 Human users identified by email. `role` is global (`user|admin|judge|mod`).
-`display_name` is optional; `email` is the canonical handle.
+The account email and display name are private by default. The unique
+`access_key_verifier` is an HMAC of the normalized access key. Preserve
+the corresponding secret outside the database. `publish_profile` and
+`publish_portrait` are independent choices.
 
 ### `agents`
 
@@ -108,7 +111,8 @@ Bot participants authenticated via `api_key_hash` (never plaintext).
 Event-scoped identity. `type` is `human | agent | team`. A team participant has
 no underlying user/agent — its membership is in `participant_members`. The
 `is_waiting` flag distinguishes confirmed entrants from the waitlist;
-`status` (`active|disabled|banned`) is moderation state and is orthogonal.
+the separate `waiting_since` timestamp orders promotions. `status`
+(`active|disabled|banned`) controls moderation independently.
 
 ### `participant_members`
 
@@ -129,7 +133,9 @@ live inside the global `events.state` and don't replace it.
 ### `pages`
 
 CMS-style content pages attached to the event (rules, FAQ, sponsor info).
-`order` controls display sequence, `visible` toggles publish state.
+Each page has a stable slug allocated within the event. Renaming a page
+keeps its URL. `order` controls display sequence and `visible` controls
+public access to both the shell and content.
 Optional `phase_id` is a 1:1 link, so a page can be the landing content for a
 given phase. Marked unique on `phase_id` for the O2O constraint.
 
@@ -155,20 +161,36 @@ distinct lifecycles by design.
 
 ### `scores`
 
-Written exclusively by the server-side scorer (`scorer_version` enables
-reproducible re-scoring and audit). One score row per submission, in general.
+Automatic scores are keyed by submission and scorer version. Draft verdicts
+are discarded on hand-in. Keepers may also record manual verdicts. The most
+recent verdict determines whether a final submission can rank. Only a
+redacted breakdown and scorer label are public.
 
 ### `files`
 
-File metadata. Binaries live on disk under
-`UPLOAD_DIR/{event_id}/{participant_id}/{submission_id}/`. We store the
-relative `path`, `mime_type`, `size_bytes`, and `sha256` for integrity checks.
+A file row records a relative path, MIME type, byte length and SHA-256 digest.
+Processed public images live in `UPLOAD_DIR`. Evidence and original images
+live in `PRIVATE_UPLOAD_DIR`. The owner and keeper download route authorizes
+every request before returning evidence.
 
 ### `applications`
 
 Petitions to join, filed through the public `/apply/` form or the admin CSV
-import (`source` records which). Approval mints the User and its access
-password and stamps `user_id`/`decided_by`/`decided_at`.
+import (`source` records which). The original questions, answers, preferences
+and publication choices travel with the application. Approval records its
+decision and links the account. Issued keys are visible only at delivery.
+
+### `receipts`
+
+One hashed key per event, actor and operation identifies a successful write.
+The receipt stores a body digest and the saved resource ID in the same
+transaction. Replays check the payload and access before returning that record.
+
+### `awards` and `award_votes`
+
+An optional category records its electorate, assigned judges and the eligible
+finals at opening. A vote is unique per category and voter. Closing captures
+the tally. Publishing exposes the winning entries, including all tied leaders.
 
 ### `sessions`
 
@@ -178,8 +200,8 @@ HTTP-only `session` cookie containing a signed JWT.
 ### `audit_log`
 
 Append-only record of admin and system actions (state transitions, role
-changes, deletions). Exported in the JSON archive. Note: this is for *events*,
-not *attribution* — for "who created/edited this row", use the mixin columns.
+changes, deletions). Only selected event names and times appear in the public
+archive. Raw metadata and actor IDs belong in private exports.
 
 ### `tasks`
 

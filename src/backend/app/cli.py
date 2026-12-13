@@ -15,6 +15,7 @@ Usage with uv (without install)::
 
 from __future__ import annotations
 
+from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -84,10 +85,11 @@ def migrate(
         hackritual migrate head
         hackritual migrate <revision_id>
     """
-    from alembic import command
+    import os
+
     from alembic.config import Config
 
-    import os
+    from alembic import command
 
     alembic_cfg = Config(os.path.join(os.path.dirname(__file__), "..", "alembic.ini"))
     console.print(f"[bold]Running migrations[/] → [cyan]{revision}[/]")
@@ -97,6 +99,82 @@ def migrate(
     except Exception as exc:
         err_console.print(f"Migration failed: {exc}")
         raise typer.Exit(code=1)
+
+
+@app.command()
+def preset(
+    path: Path,
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview the import without saving."),
+) -> None:
+    """Apply a JSON event preset to a migrated DRAFT database."""
+    import sqlite3
+
+    from pydantic import ValidationError
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.orm import Session
+    from sqlalchemy.pool import NullPool
+
+    from app.config import settings
+    from app.database import SessionLocal
+    from app.schemas.presets import EventPreset
+    from app.services.presets import PresetError, apply_preset
+
+    try:
+        with path.open("rb") as source:
+            raw = source.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise PresetError("Preset exceeds 1 MiB.")
+        data = EventPreset.model_validate_json(raw)
+        target = Path(settings.db_path)
+        if not target.is_file() or target.stat().st_size == 0:
+            if dry_run:
+                console.print("Dry run. Valid preset. Run migrate to initialize the database.")
+                return
+            raise PresetError("Run migrate before applying a preset.")
+        if dry_run:
+            # The server's normal connection updates SQLite's journal mode.
+            uri = target.resolve().as_uri() + "?mode=ro"
+            reader = create_engine(
+                "sqlite://", creator=lambda: sqlite3.connect(uri, uri=True), poolclass=NullPool
+            )
+            with Session(reader) as db:
+                report = apply_preset(db, data, dry_run=True)
+        else:
+            with SessionLocal() as db:
+                report = apply_preset(db, data, dry_run=False)
+                db.commit()
+    except ValidationError as exc:
+        for issue in exc.errors(include_input=False):
+            field = ".".join(map(str, issue["loc"])) or "document"
+            err_console.print(f"Invalid preset field {field} — {issue['msg']}", markup=False)
+        raise typer.Exit(1) from None
+    except (PresetError, OSError) as exc:
+        err_console.print(str(exc), markup=False)
+        raise typer.Exit(1) from None
+    except SQLAlchemyError:
+        err_console.print("Preset failed. Check the database path and pending migrations.")
+        raise typer.Exit(1) from None
+    console.print("Dry run. No changes saved." if dry_run else "Preset applied.")
+    console.print("Changes — " + (", ".join(report.changed) or "none"), markup=False)
+    if report.preserved:
+        console.print("Keeper edits preserved — " + ", ".join(report.preserved), markup=False)
+
+
+# --------------------------------------------------------------------------- #
+# restore
+# --------------------------------------------------------------------------- #
+@app.command()
+def restore(archive: Path, target: Path) -> None:
+    """Verify a private snapshot and restore it into a new or empty directory."""
+    from app.services.recovery import BackupError, restore_backup
+
+    try:
+        event_id = restore_backup(archive, target)
+    except (BackupError, OSError) as exc:
+        err_console.print(f"Restore failed: {exc}", markup=False)
+        raise typer.Exit(code=1)
+    console.print(f"Verified and restored {event_id} into {target}.", markup=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -120,8 +198,8 @@ def health(
         hackritual health
         hackritual health --url https://my-space.hf.space
     """
-    import urllib.request
     import json as _json
+    import urllib.request
 
     endpoint = f"{url.rstrip('/')}/api/health"
     console.print(f"Checking [cyan]{endpoint}[/] ...")
@@ -265,6 +343,7 @@ def info() -> None:
         ("db_path", settings.db_path),
         ("upload_dir", settings.upload_dir),
         ("jwt_secret", _SECRET),
+        ("access_key_secret", _SECRET if settings.access_key_secret else "local key file"),
         ("jwt_algorithm", settings.jwt_algorithm),
         ("jwt_expire_minutes", str(settings.jwt_expire_minutes)),
         ("event_id", settings.event_id),

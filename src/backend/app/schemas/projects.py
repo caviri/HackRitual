@@ -99,6 +99,7 @@ class SubmissionFileResponse(BaseModel):
     """Metadata for a file attached to a submission (no blob)."""
 
     id: str
+    is_public: bool
     submission_id: str
     filename: str
     mime_type: str

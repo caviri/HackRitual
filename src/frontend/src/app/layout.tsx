@@ -6,6 +6,8 @@ import { Footer } from '../components/footer';
 import { StageSwitcher } from '../components/stage-switcher';
 import { SvgFilters } from '../components/svg-filters';
 import { CommandPalette } from '../components/command-palette';
+import { EventProvider } from '../lib/use-stage';
+import { PresetProvider } from '../lib/use-preset';
 
 const display = EB_Garamond({
   subsets: ['latin'],
@@ -41,11 +43,15 @@ export default function RootLayout({
     >
       <body className="min-h-screen flex flex-col">
         <SvgFilters />
-        <StageSwitcher />
-        <Nav />
-        <main className="flex-1">{children}</main>
-        <Footer />
-        <CommandPalette />
+        <EventProvider>
+          <PresetProvider>
+            <StageSwitcher />
+            <Nav />
+            <main className="flex-1">{children}</main>
+            <Footer />
+            <CommandPalette />
+          </PresetProvider>
+        </EventProvider>
       </body>
     </html>
   );

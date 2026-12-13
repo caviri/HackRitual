@@ -14,13 +14,13 @@ from fastapi import (
     File as FastAPIFile,
 )
 from fastapi.responses import FileResponse
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
-from app.middleware.actor import Actor, get_current_actor
+from app.middleware.actor import Actor, get_current_actor, get_optional_actor
 from app.middleware.auth import require_admin
+from app.middleware.uploads import ATTACHMENT_LIMIT, read_upload, validate_contents
 from app.models.file import File as FileModel
 from app.models.participant import Participant
 from app.models.project import Project
@@ -39,9 +39,17 @@ from app.schemas.projects import (
 )
 from app.services import submissions as submission_rules
 from app.services.audit import log_action
-from app.services.event import get_event, load_config
-from app.services.scoring_service import score_submission
-from app.utils.files import delete_upload, get_upload_path, save_upload
+from app.services.event import event_actions, event_for_write, load_config
+from app.services.publication import SubmissionAccess, visible_projects
+from app.services.receipts import IdempotencyKey, RequestReceipt
+from app.utils.files import (
+    delete_upload,
+    get_upload_path,
+    is_public_image,
+    new_uploads,
+    save_upload,
+    storage_lock,
+)
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -54,8 +62,9 @@ def list_projects(
     track_id: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
     db: Session = Depends(get_db),
+    actor: Actor | None = Depends(get_optional_actor),
 ) -> list[Project]:
-    q = db.query(Project)
+    q = visible_projects(db, actor)
     if track_id:
         q = q.filter(Project.track_id == track_id)
     if status_filter:
@@ -64,8 +73,12 @@ def list_projects(
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)
-def get_project(project_id: str, db: Session = Depends(get_db)) -> Project:
-    project = db.get(Project, project_id)
+def get_project(
+    project_id: str,
+    db: Session = Depends(get_db),
+    actor: Actor | None = Depends(get_optional_actor),
+) -> Project:
+    project = visible_projects(db, actor).filter_by(id=project_id).first()
     if not project:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "project not found")
     return project
@@ -74,11 +87,13 @@ def get_project(project_id: str, db: Session = Depends(get_db)) -> Project:
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 def create_project(
     body: ProjectCreate,
+    request_key: IdempotencyKey = None,
     db: Session = Depends(get_db),
     actor: Actor = Depends(get_current_actor),
 ) -> Project:
     """Accepts both users and agents as proposers — but only on behalf of a
     participant the actor actually controls (or as the keeper)."""
+    receipt = RequestReceipt.start(db, request_key, f"{actor.kind}:{actor.id}", "project", body)
     participant = db.get(Participant, body.proposed_by_participant_id)
     if not participant:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown participant")
@@ -87,19 +102,15 @@ def create_project(
             status.HTTP_403_FORBIDDEN,
             "you may only propose on behalf of your own participant",
         )
-    if participant.status != "active":
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "participant is not active"
-        )
-    # Proposals are accepted while registration is — DRAFT and OPEN. Once the
-    # gates close the slate is fixed (admins may still curate).
-    if not actor.is_admin:
-        event_state = get_event(db).state
-        if event_state not in ("DRAFT", "OPEN"):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"proposals are closed in {event_state} state",
-            )
+    if previous := receipt.replay(db, Project):
+        return previous
+    event = event_for_write(db)
+    if participant.status != "active" or participant.is_waiting or participant.event_id != event.id:
+        raise HTTPException(403, "Only confirmed, active participants can propose.")
+    if not event_actions(db, event)["propose"]:
+        raise HTTPException(409, "Project proposals are closed.")
+    if actor.agent and load_config(event)["agent_policy"] != "allowed":
+        raise HTTPException(403, "Agent proposals are disabled.")
     # created_by_user_id only meaningful for users; for agents, leave null and
     # rely on participant linkage to attribute provenance.
     actor_user_id = actor.user.id if actor.user else None
@@ -116,6 +127,7 @@ def create_project(
     )
     db.add(project)
     db.flush()
+    receipt.record(db, project.id)
     log_action(db, "project.proposed", actor_id=actor_user_id,
                target_type="project", target_id=project.id,
                metadata={"title": project.title})
@@ -131,10 +143,12 @@ def update_project_status(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> Project:
+    if event_for_write(db).state in {"FINAL", "ARCHIVED"}:
+        raise HTTPException(409, "Published projects are locked.")
     project = db.get(Project, project_id)
     if not project:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "project not found")
-    project.status = body.status
+    project.status = body.status  # moderated by the keeper
     project.modified_by_user_id = admin.id
     log_action(db, f"project.{body.status}", actor_id=admin.id,
                target_type="project", target_id=project.id,
@@ -156,13 +170,15 @@ def list_submissions(
     project_id: str | None = Query(None),
     participant_id: str | None = Query(None),
     db: Session = Depends(get_db),
-) -> list[Submission]:
-    q = db.query(Submission)
+    actor: Actor | None = Depends(get_optional_actor),
+) -> list[SubmissionResponse]:
+    access = SubmissionAccess.for_actor(db, actor)
+    q = access.query()
     if project_id:
         q = q.filter(Submission.project_id == project_id)
     if participant_id:
         q = q.filter(Submission.participant_id == participant_id)
-    return q.order_by(Submission.modified_at.desc()).all()
+    return [access.response(sub) for sub in q.order_by(Submission.modified_at.desc())]
 
 
 # Declared before "/{submission_id}" so the literal path wins the match.
@@ -184,11 +200,13 @@ def list_my_submissions(
 
 
 @submissions_router.get("/{submission_id}", response_model=SubmissionResponse)
-def get_submission(submission_id: str, db: Session = Depends(get_db)) -> Submission:
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
-    return sub
+def get_submission(
+    submission_id: str,
+    db: Session = Depends(get_db),
+    actor: Actor | None = Depends(get_optional_actor),
+) -> SubmissionResponse:
+    access = SubmissionAccess.for_actor(db, actor)
+    return access.response(access.get(submission_id))
 
 
 @submissions_router.post(
@@ -198,69 +216,13 @@ def get_submission(submission_id: str, db: Session = Depends(get_db)) -> Submiss
 )
 def create_submission(
     body: SubmissionCreate,
+    request_key: IdempotencyKey = None,
     db: Session = Depends(get_db),
     actor: Actor = Depends(get_current_actor),
 ) -> Submission:
-    """
-    Versioned submission create. Users and agents both call this.
-
-    Gated by the ritual (only OPEN accepts work) and by the per-participant
-    submission limit from event config.
-    """
-    submission_rules.require_open(db)
-
-    participant = db.get(Participant, body.participant_id)
-    if participant is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown participant")
-    if participant.status != "active":
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "participant is not active"
-        )
-
-    submission_rules.enforce_submission_limit(db, body.participant_id)
-
-    existing_max = (
-        db.query(func.coalesce(func.max(Submission.version), 0))
-        .filter(
-            Submission.project_id == body.project_id,
-            Submission.participant_id == body.participant_id,
-        )
-        .scalar()
-    )
-    actor_user_id = actor.user.id if actor.user else None
-    sub = Submission(
-        event_id=settings.event_id,
-        project_id=body.project_id,
-        participant_id=body.participant_id,
-        version=(existing_max or 0) + 1,
-        title=body.title,
-        description=body.description,
-        result=body.result,
-        payload_json=body.payload_json,
-        status="draft",
-        created_by_user_id=actor_user_id,
-        modified_by_user_id=actor_user_id,
-    )
-    db.add(sub)
-    db.flush()
-
-    offered_project = db.get(Project, sub.project_id)
-    log_action(db, "submission.offered", actor_id=actor_user_id,
-               target_type="submission", target_id=sub.id,
-               metadata={"project": offered_project.title if offered_project else None,
-                         "version": sub.version})
-
-    # Server-authoritative auto-scoring (Step 08), if enabled for the event.
-    if load_config(get_event(db)).get("auto_score"):
-        score_submission(db, sub.id)
-
-    from app.services import metrics_service
-
-    metrics_service.increment(db, "submissions_count")
-    db.commit()
-    db.refresh(sub)
-
-    return sub
+    """Submit one new draft as a member of a participant or as an agent."""
+    receipt = RequestReceipt.start(db, request_key, f"{actor.kind}:{actor.id}", "submission", body)
+    return submission_rules.offer(db, actor, body, receipt)
 
 
 @submissions_router.patch("/{submission_id}", response_model=SubmissionResponse)
@@ -270,22 +232,25 @@ def update_submission(
     db: Session = Depends(get_db),
     actor: Actor = Depends(get_current_actor),
 ) -> Submission:
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
-    submission_rules.assert_can_act_on(db, actor, sub)
-    if sub.status == "final" and body.status != "withdrawn":
-        raise HTTPException(status.HTTP_409_CONFLICT, "submission is final")
-    previous_status = sub.status
-    for field, value in body.model_dump(exclude_unset=True).items():
+    event = submission_rules.require_open(db)
+    sub = _require_submission(db, submission_id)
+    submission_rules.require_eligible(db, actor, sub, event)
+    changes = body.model_dump(exclude_unset=True)
+    if not changes or ("status" in changes and body.status is None):
+        raise HTTPException(422, "Specify valid submission changes.")
+    if sub.status != "draft" and changes != {"status": "withdrawn"}:
+        raise HTTPException(409, "Only a draft can be edited.")
+    if body.status == "withdrawn" and len(changes) > 1:
+        raise HTTPException(409, "Withdraw without changing the submission.")
+    user_id = actor.user.id if actor.user else None
+    changes.pop("status", None)
+    for field, value in changes.items():
         setattr(sub, field, value)
-    if actor.user:
-        sub.modified_by_user_id = actor.user.id
-    if sub.status == "final" and previous_status != "final":
-        log_action(db, "submission.finalised",
-                   actor_id=actor.user.id if actor.user else None,
-                   target_type="submission", target_id=sub.id,
-                   metadata={"title": sub.title, "version": sub.version})
+    sub.modified_by_user_id = user_id
+    if body.status == "final":
+        submission_rules.finalize(db, sub, user_id)
+    elif body.status == "withdrawn":
+        submission_rules.withdraw(db, sub, user_id)
     db.commit()
     db.refresh(sub)
     return sub
@@ -300,28 +265,17 @@ def withdraw_submission(
     actor: Actor = Depends(get_current_actor),
 ) -> Submission:
     """Withdraw a submission. Owner only, and only while the event is OPEN."""
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
-    submission_rules.assert_can_act_on(db, actor, sub)
-    # Can only withdraw while work is still being accepted.
-    submission_rules.require_open(db)
-    sub.status = "withdrawn"
-    if actor.user:
-        sub.modified_by_user_id = actor.user.id
-    log_action(db, "submission.withdrawn",
-               actor_id=actor.user.id if actor.user else None,
-               target_type="submission", target_id=sub.id,
-               metadata={"title": sub.title, "version": sub.version})
+    event = submission_rules.require_open(db)
+    sub = _require_submission(db, submission_id)
+    submission_rules.require_eligible(db, actor, sub, event)
+    submission_rules.withdraw(db, sub, actor.user.id if actor.user else None)
     db.commit()
     db.refresh(sub)
     return sub
 
 
 # ─── Submission files (controlled upload + download) ─────────────────────────
-# Files live on disk under UPLOAD_DIR/<event>/<participant>/<submission>/ and are
-# never served from the static mount — downloads go through the gated endpoint
-# below so ownership can be checked.
+# Attachments and public plates share metadata but have separate storage roots.
 
 ALLOWED_FILE_MIME = {
     "image/png",
@@ -335,18 +289,19 @@ ALLOWED_FILE_MIME = {
     "text/markdown",
     "text/csv",
 }
-MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB per file (spec default)
+MAX_FILE_BYTES = ATTACHMENT_LIMIT
 
 
 def _original_name(path: str) -> str:
     """Recover the client filename from a stored path (`<uuid>_<name>`)."""
-    stored = path.rsplit("/", 1)[-1]
+    stored = path.replace("\\", "/").rsplit("/", 1)[-1]
     return stored.split("_", 1)[-1] if "_" in stored else stored
 
 
 def _file_response(row: FileModel) -> SubmissionFileResponse:
     return SubmissionFileResponse(
         id=row.id,
+        is_public=is_public_image(row.path),
         submission_id=row.submission_id,
         filename=_original_name(row.path),
         mime_type=row.mime_type,
@@ -367,10 +322,12 @@ def _require_submission(db: Session, submission_id: str) -> Submission:
     "/{submission_id}/files", response_model=list[SubmissionFileResponse]
 )
 def list_submission_files(
-    submission_id: str, db: Session = Depends(get_db)
+    submission_id: str,
+    db: Session = Depends(get_db),
+    actor: Actor = Depends(get_current_actor),
 ) -> list[SubmissionFileResponse]:
-    """File metadata for a submission (public — no blobs, no paths leaked)."""
-    _require_submission(db, submission_id)
+    """Filenames and checksums are visible to the submission's owners and admins."""
+    submission_rules.assert_can_act_on(db, actor, _require_submission(db, submission_id))
     rows = (
         db.query(FileModel)
         .filter(FileModel.submission_id == submission_id)
@@ -385,7 +342,7 @@ def list_submission_files(
     response_model=SubmissionFileResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def attach_submission_file(
+def attach_submission_file(
     submission_id: str,
     file: UploadFile = FastAPIFile(...),
     db: Session = Depends(get_db),
@@ -394,40 +351,22 @@ async def attach_submission_file(
     """Attach a file to a submission. Owner/admin only, while the event is OPEN."""
     sub = _require_submission(db, submission_id)
     submission_rules.assert_can_act_on(db, actor, sub)
-    submission_rules.require_open(db)
-
-    if file.content_type not in ALLOWED_FILE_MIME:
-        raise HTTPException(
-            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            f"unsupported type '{file.content_type}'",
+    raw = read_upload(file, MAX_FILE_BYTES, ALLOWED_FILE_MIME)
+    validate_contents(raw, file.content_type)
+    with storage_lock, new_uploads() as write:
+        submission_rules.require_editable(db, actor, sub)
+        meta = save_upload(
+            raw,
+            file.filename or "file",
+            file.content_type,
+            sub.id,
+            sub.participant_id,
+            sub.event_id,
+            write=write,
         )
-    raw = await file.read()
-    if len(raw) == 0:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty file")
-    if len(raw) > MAX_FILE_BYTES:
-        raise HTTPException(
-            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            f"file exceeds {MAX_FILE_BYTES} bytes",
-        )
-
-    meta = save_upload(
-        raw,
-        file.filename or "file",
-        file.content_type,
-        sub.id,
-        sub.participant_id,
-        sub.event_id,
-    )
-    row = FileModel(
-        id=meta["id"],
-        submission_id=sub.id,
-        path=meta["path"],
-        mime_type=meta["mime_type"],
-        size_bytes=meta["size_bytes"],
-        sha256=meta["sha256"],
-    )
-    db.add(row)
-    db.commit()
+        row = FileModel(**meta)
+        db.add(row)
+        db.commit()
     db.refresh(row)
     return _file_response(row)
 
@@ -452,6 +391,7 @@ def download_submission_file(
         str(abs_path),
         media_type=row.mime_type,
         filename=_original_name(row.path),
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 
@@ -469,13 +409,17 @@ def delete_submission_file(
     """Remove an attached file. Owner/admin only, while the event is OPEN."""
     sub = _require_submission(db, submission_id)
     submission_rules.assert_can_act_on(db, actor, sub)
-    submission_rules.require_open(db)
-    row = db.get(FileModel, file_id)
-    if not row or row.submission_id != submission_id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "file not found")
-    delete_upload(row.path)
-    db.delete(row)
-    db.commit()
+    with storage_lock:
+        submission_rules.require_editable(db, actor, sub)
+        row = db.get(FileModel, file_id)
+        if not row or row.submission_id != submission_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "file not found")
+        path = row.path
+        db.delete(row)
+        db.commit()
+        # Legacy identical plates may still share one content-addressed path.
+        if db.query(FileModel.id).filter_by(path=path).first() is None:
+            delete_upload(path)
 
 
 # ─── Admin submission management ─────────────────────────────────────────────
@@ -538,11 +482,19 @@ def admin_update_submission_status(
     admin: User = Depends(require_admin),
 ) -> Submission:
     """Admin moderation — change status (e.g. disqualify) with an audit trail."""
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
+    submission_rules.require_open(db)
+    sub = _require_submission(db, submission_id)
     previous = sub.status
-    sub.status = body.status
+    if previous == body.status:
+        return sub
+    if previous == "withdrawn":
+        submission_rules.enforce_submission_limit(db, sub.participant_id)
+    if body.status == "final":
+        submission_rules.finalize(db, sub, admin.id)
+    elif body.status == "withdrawn":
+        submission_rules.withdraw(db, sub, admin.id)
+    else:
+        sub.status = body.status
     sub.modified_by_user_id = admin.id
     log_action(
         db,

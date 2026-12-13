@@ -113,11 +113,22 @@ def _team_for(db: Session, event_id: str, team_name: str, cache: dict) -> Partic
     return team
 
 
-def import_csv(db: Session, raw: bytes, *, admin_id: str, event_id: str) -> ImportReport:
+def import_csv(
+    db: Session,
+    raw: bytes,
+    *,
+    admin_id: str,
+    event_id: str,
+    registration_override: bool = False,
+) -> ImportReport:
     """Run the import. Commits once at the end. Raises CsvFormatError only
     for whole-file problems; per-row trouble lands in the report."""
     from app.models.participant_member import ParticipantMember
+    from app.services.event import event_actions, get_event, load_config
 
+    event = get_event(db)
+    team_limit = load_config(event)["team_capacity"]
+    teams_open = event_actions(db, event)["teams"]
     rows = _parse_rows(raw)
     report = ImportReport()
     team_cache: dict[str, Participant] = {}
@@ -156,35 +167,35 @@ def import_csv(db: Session, raw: bytes, *, admin_id: str, event_id: str) -> Impo
         )
         db.add(application)
         db.flush()
-        approve_application(db, application, decided_by=admin_id)
+        user, password = approve_application(db, application, decided_by=admin_id)
 
-        user = db.get(User, application.user_id)
-
-        if team_name:
+        person = (
+            db.query(Participant)
+            .join(ParticipantMember)
+            .filter(ParticipantMember.user_id == user.id, Participant.type == "human")
+            .one()
+        )
+        assigned = None
+        team_note = None
+        if team_name and person.is_waiting:
+            team_note = "On the waiting list. Assign a team after promotion."
+        elif team_name and not teams_open:
+            team_note = "Team changes are closed."
+        elif team_name:
             team = _team_for(db, event_id, team_name, team_cache)
-            already_member = (
-                db.query(ParticipantMember)
-                .filter(
-                    ParticipantMember.participant_id == team.id,
-                    ParticipantMember.user_id == user.id,
-                )
-                .first()
-            )
-            if not already_member:
-                first_member = (
-                    db.query(ParticipantMember)
-                    .filter(ParticipantMember.participant_id == team.id)
-                    .first()
-                    is None
-                )
+            count = db.query(ParticipantMember).filter_by(participant_id=team.id).count()
+            if team_limit and count >= team_limit:
+                team_note = "Team full. Assign a different team."
+            else:
                 db.add(
                     ParticipantMember(
                         participant_id=team.id,
                         user_id=user.id,
-                        role_in_team="captain" if first_member else "member",
+                        role_in_team="member" if count else "captain",
                     )
                 )
                 db.flush()
+                assigned = team.display_name
 
         report.created.append(
             {
@@ -192,8 +203,10 @@ def import_csv(db: Session, raw: bytes, *, admin_id: str, event_id: str) -> Impo
                 "user_id": user.id,
                 "name": name,
                 "email": email,
-                "team": team_name or None,
-                "access_password": user.access_password,
+                "team": assigned,
+                "is_waiting": person.is_waiting,
+                "team_note": team_note,
+                "access_password": password,
             }
         )
 
@@ -205,6 +218,7 @@ def import_csv(db: Session, raw: bytes, *, admin_id: str, event_id: str) -> Impo
             "created": len(report.created),
             "skipped": len(report.skipped),
             "errors": len(report.errors),
+            "registration_override": registration_override and bool(report.created),
         },
     )
     db.commit()

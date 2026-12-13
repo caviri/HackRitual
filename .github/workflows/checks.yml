@@ -1,0 +1,67 @@
+name: Event checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
+      - name: Install locked dependencies and check the CLI
+        working-directory: src/backend
+        run: |
+          uv sync --locked --extra dev
+          uv run --locked --extra dev hackritual --help
+          uv run --locked --extra dev python -c "import wasmtime"
+      - name: Lint, compare the API reference, and run tests including migrations
+        run: |
+          make lint
+          make check-api
+          make test-backend
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build the site and install Chromium
+        working-directory: src/frontend
+        run: |
+          corepack enable
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm build
+          corepack pnpm exec playwright install --with-deps chromium
+      - name: Run the browser suite against a migrated temporary event
+        run: make test-browser
+      - name: Keep the desktop and mobile screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-screenshots
+          path: src/frontend/test-results/**/*.png
+          if-no-files-found: ignore
+          retention-days: 5
+
+  image:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the production image
+        run: docker build -f tools/image/docker/Dockerfile -t hackritual-test .
+      - name: Rehearse scoring and archiving with a real worker
+        run: bash tools/tests/check_image.sh hackritual-test

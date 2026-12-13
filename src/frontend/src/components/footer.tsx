@@ -3,8 +3,11 @@
 import { useEffect, useState } from 'react';
 import { RitualLog } from './ritual-log';
 import { ThemeSwitcher } from './theme-switcher';
-import { getStageData, parseStageFromUrl, type LogEntry, type EventState } from '../lib/mocks';
-import { api, backendPresent, type LogEntryDTO } from '../lib/api';
+import type { LogEntry, EventState } from '../lib/mocks';
+import { api, STATIC_DEMO, type LogEntryDTO } from '../lib/api';
+import { useEvent } from '../lib/use-stage';
+import { usePreset } from '../lib/use-preset';
+import { displayInstant } from '../lib/time';
 
 const LOG_LABEL: Record<EventState, string> = {
   DRAFT: 'log · circle drawn',
@@ -71,44 +74,33 @@ function auditToLogEntry(e: LogEntryDTO): LogEntry {
 }
 
 export function Footer() {
-  const [entries, setEntries] = useState<LogEntry[]>(getStageData('OPEN').ritualLog);
-  const [state, setState] = useState<EventState>('OPEN');
+  const preset = usePreset();
+  const [entries, setEntries] = useState<LogEntry[]>([]);
+  const { event, stage } = useEvent();
+  const state = STATIC_DEMO ? stage.state : event?.state;
 
   useEffect(() => {
-    const s = parseStageFromUrl(window.location.search);
-    setState(s);
-    setEntries(getStageData(s).ritualLog);
-
-    let timer: ReturnType<typeof setInterval> | null = null;
-    void backendPresent().then(async (present) => {
-      if (!present) return;
-      const load = async () => {
-        const [page, event] = await Promise.all([
-          api.logPage({ limit: 12 }),
-          api.event(),
-        ]);
-        if (event?.state) setState(event.state as EventState);
-        const next = (page?.entries ?? []).map(auditToLogEntry);
-        // Only swap when something actually changed — the widget replays its
-        // reveal animation on every new entries array.
-        setEntries((prev) =>
-          JSON.stringify(prev) === JSON.stringify(next) ? prev : next,
-        );
-      };
-      await load();
-      // The log is alive: keep tailing while the page is open.
-      timer = setInterval(() => void load(), 30_000);
-    });
-    return () => {
-      if (timer) clearInterval(timer);
+    if (STATIC_DEMO) return;
+    let disposed = false;
+    const load = async () => {
+      if (document.hidden) return;
+      const page = await api.logPage({ limit: 12 });
+      const next = (page?.entries ?? []).map(auditToLogEntry);
+      if (!disposed) setEntries((prev) => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
     };
-  }, []);
+    void load();
+    const timer = setInterval(load, 30_000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [state]);
 
   return (
     <footer className="border-t border-rule mt-32">
       <div className="mx-auto w-full max-w-6xl px-6 py-10 grid gap-10 lg:grid-cols-[1.4fr_1fr]">
         <div className="ascii-frame p-5">
-          <RitualLog entries={entries} label={LOG_LABEL[state]} />
+          <RitualLog entries={STATIC_DEMO ? stage.ritualLog : entries} label={state && LOG_LABEL[state]} />
         </div>
 
         <div className="flex flex-col justify-between gap-6">
@@ -123,11 +115,27 @@ export function Footer() {
               </li>
               <li>
                 <span className="text-fg-dim">state    </span>
-                <span className="text-primary">{state}</span>
+                <span className="text-primary">{state ?? 'unavailable'}</span>
               </li>
+              {event && (
+                <li>
+                  <span className="text-fg-dim">{state === 'DRAFT' ? 'starts ' : 'ends '}</span>
+                  <time dateTime={state === 'DRAFT' ? event.start : event.end}>
+                    {displayInstant(state === 'DRAFT' ? event.start : event.end)}
+                  </time>
+                </li>
+              )}
+              {preset?.organizer_email && (
+                <li className="break-all">
+                  <span className="text-fg-dim">organizer </span>
+                  <a href={`mailto:${preset.organizer_email}`} className="text-primary hover:underline">
+                    {preset.organizer_email}
+                  </a>
+                </li>
+              )}
               <li>
                 <span className="text-fg-dim">storage  </span>
-                <span className="text-fg">/data/app.db</span>
+                <span className="text-fg">SQLite</span>
               </li>
               <li>
                 <span className="text-fg-dim">api      </span>

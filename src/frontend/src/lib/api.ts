@@ -13,23 +13,39 @@
  * Endpoints map 1:1 to the FastAPI routers under /api/*.
  */
 
+import type { ApplicationPreferences, ApplicationQuestion } from './application-form';
+
 export type EventState = 'DRAFT' | 'OPEN' | 'FROZEN' | 'FINAL' | 'ARCHIVED';
 export type ImageEffect = 'none' | 'dither' | 'halftone';
 export type ProjectStatus = 'proposed' | 'approved' | 'rejected';
 export type SubmissionStatus = 'draft' | 'final' | 'withdrawn';
+export type EventAction = 'register' | 'teams' | 'propose' | 'submit';
+
+export interface EventConfig {
+  registration_open: boolean;
+  event_capacity?: number;
+  team_capacity?: number;
+  action_phases?: Partial<Record<EventAction, string>>;
+}
+
+export interface ActionWindow {
+  phase_id: string;
+  starts_at: string | null;
+  ends_at: string | null;
+  extended_until?: string | null;
+}
 
 export interface EventDTO {
   id: string;
   title: string;
   type: string;
   state: EventState;
-  // The live API returns start/end; start_at/end_at kept for older callers.
-  start?: string;
-  end?: string;
-  start_at?: string;
-  end_at?: string;
-  created_at: string;
-  updated_at: string;
+  start: string;
+  end: string;
+  config: EventConfig;
+  auto_transitions?: boolean;
+  actions?: Partial<Record<EventAction, boolean>>;
+  action_windows?: Partial<Record<EventAction, ActionWindow>>;
 }
 
 export interface TrackDTO {
@@ -54,6 +70,7 @@ export interface PhaseDTO {
 
 export interface PageDTO {
   id: string;
+  slug: string;
   event_id: string;
   title: string;
   content: string;
@@ -194,6 +211,7 @@ export interface MeParticipantDTO {
   status: string;
   is_waiting: boolean;
   affiliation: string | null;
+  role_in_team?: string | null;
 }
 
 export interface MeDTO {
@@ -202,6 +220,9 @@ export interface MeDTO {
   role: string;
   display_name: string | null;
   participant?: MeParticipantDTO | null;
+  participants?: MeParticipantDTO[];
+  publish_profile: boolean;
+  publish_portrait: boolean;
   portrait?: PortraitInfo | null;
 }
 
@@ -270,6 +291,28 @@ export interface AdminDashboardDTO {
   recent_audit: AdminAuditEntryDTO[];
 }
 
+export interface AdminRosterDTO {
+  totals: { confirmed: number; waiting: number; teams: number; agents: number };
+  entries: {
+    id: string;
+    type: ParticipantDTO['type'];
+    display_name: string;
+    status: string;
+    is_waiting: boolean;
+    members: {
+      member_id: string;
+      user_id: string | null;
+      display_name: string | null;
+      email: string | null;
+      role_in_team: string | null;
+      application_status: ApplicationStatus | null;
+      application_id?: string | null;
+    }[];
+    draft_count: number;
+    final_count: number;
+  }[];
+}
+
 export interface ScoringStatusDTO {
   scorer: { type: string; version: string };
   counts_by_status: Record<string, number>;
@@ -298,6 +341,7 @@ export interface HealthDTO {
 
 export interface SubmissionFileDTO {
   id: string;
+  is_public: boolean;
   submission_id: string;
   filename: string;
   mime_type: string;
@@ -324,10 +368,10 @@ export interface ApplicationUserDTO {
   id: string;
   email: string;
   display_name: string | null;
-  access_password: string | null;
 }
 
-export interface ApplicationDTO {
+export interface ApplicationDTO extends ApplicationPreferences {
+  question_snapshot: ApplicationQuestion[];
   id: string;
   name: string;
   email: string;
@@ -353,6 +397,8 @@ export interface CsvImportRowDTO {
   name: string;
   email: string;
   team: string | null;
+  is_waiting?: boolean;
+  team_note?: string | null;
   access_password: string;
 }
 
@@ -414,12 +460,14 @@ export interface AdminUserDTO {
   display_name: string | null;
   role: string;
   status: string;
-  access_password: string | null;
   created_at: string;
   last_login_at: string | null;
 }
 
 const BASE = '';
+// A static preview is an explicit build choice. A failed read must never
+// switch the live site into a simulation or admit an anonymous keeper.
+export const STATIC_DEMO = process.env.NEXT_PUBLIC_STATIC_DEMO === 'true';
 
 const STAGE_NAMES = ['DRAFT', 'OPEN', 'FROZEN', 'FINAL', 'ARCHIVED'];
 const STAGE_STORAGE_KEY = 'hackritual:demo_stage';
@@ -459,19 +507,14 @@ export function setDemoStage(stage: string | null): void {
     : 'demo_stage=; path=/; max-age=0';
 }
 
-function stageHeaders(): Record<string, string> {
+async function stageHeaders(): Promise<Record<string, string>> {
   const stage = currentDemoStage();
-  return stage ? { 'x-demo-stage': stage } : {};
+  return stage && (await health())?.demo_stages ? { 'x-demo-stage': stage } : {};
 }
 
 export async function fetchJson<T>(path: string, fallback: T): Promise<T> {
   try {
-    const res = await fetch(`${BASE}${path}`, {
-      headers: { accept: 'application/json', ...stageHeaders() },
-      credentials: 'include',
-    });
-    if (!res.ok) return fallback;
-    return (await res.json()) as T;
+    return await requireJson<T>(path);
   } catch {
     return fallback;
   }
@@ -481,9 +524,12 @@ export async function requireJson<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
+  if (STATIC_DEMO) throw new Error('Static preview. Changes cannot be saved.');
   const res = await fetch(`${BASE}${path}`, {
+    cache: 'no-store',
+    signal: !init.method || init.method === 'GET' ? AbortSignal.timeout?.(15_000) : undefined,
     ...init,
-    headers: { accept: 'application/json', ...stageHeaders(), ...(init.headers ?? {}) },
+    headers: { accept: 'application/json', ...(await stageHeaders()), ...(init.headers ?? {}) },
     credentials: 'include',
   });
   if (!res.ok) {
@@ -494,39 +540,87 @@ export async function requireJson<T>(
 
 /** DELETE that expects 204 — shares the stage header and error semantics. */
 async function deleteVoid(path: string): Promise<void> {
+  if (STATIC_DEMO) throw new Error('Static preview. Changes cannot be saved.');
   const res = await fetch(`${BASE}${path}`, {
     method: 'DELETE',
-    headers: stageHeaders(),
+    headers: await stageHeaders(),
     credentials: 'include',
   });
   if (!res.ok) throw new ApiError(res.status, await res.text().catch(() => ''));
 }
 
-let _backendPresent: Promise<boolean> | null = null;
+let healthCheck: Promise<HealthDTO | null> | undefined;
 
-/** True when a real backend answers /api/health (memoized for the page load).
- * Pages must render API data — even empty lists — whenever this is true;
- * the stage mocks are reserved for the backend-less static demo. */
-export function backendPresent(): Promise<boolean> {
-  if (_backendPresent === null) {
-    _backendPresent = fetch(`${BASE}/api/health`, {
-      headers: { accept: 'application/json', ...stageHeaders() },
-      credentials: 'include',
-    })
-      .then(async (res) => {
-        if (!res.ok) return false;
-        const h = (await res.json()) as HealthDTO;
-        return h.db_ok === true && h.event_id !== 'demo';
-      })
-      .catch(() => false);
-  }
-  return _backendPresent;
+// Only a server advertising stage snapshots may receive a demo header.
+function health(): Promise<HealthDTO | null> {
+  if (STATIC_DEMO) return Promise.resolve(null);
+  return healthCheck ??= fetch('/api/health', { cache: 'no-store', signal: AbortSignal.timeout?.(10_000) })
+    .then(async (response) => response.ok ? await response.json() as HealthDTO : null)
+    .catch(() => null);
+}
+
+export async function backendPresent(): Promise<boolean> {
+  return !STATIC_DEMO;
 }
 
 export class ApiError extends Error {
   constructor(public status: number, public body: string) {
     super(`api ${status}: ${body || '(no body)'}`);
   }
+
+  get detail(): string | undefined {
+    try {
+      const { detail } = JSON.parse(this.body);
+      if (typeof detail === 'string') return detail;
+      if (Array.isArray(detail)) return detail.map((issue) => issue.msg).join(' ');
+    } catch {
+      // Proxies can send an HTML error page. Keep it out of the form.
+    }
+    return undefined;
+  }
+}
+
+async function createRecord<T extends { id: string }>(
+  path: string, input: object, key: string, valid: (record: T) => boolean,
+): Promise<T> {
+  const receipt = await requireJson<T>(path, {
+    method: 'POST',
+    signal: AbortSignal.timeout?.(30_000),
+    headers: { 'content-type': 'application/json', 'Idempotency-Key': key },
+    body: JSON.stringify(input),
+  });
+  if (typeof receipt?.id !== 'string' || !receipt.id.trim() || !valid(receipt)) {
+    throw new Error('Invalid receipt');
+  }
+  return receipt;
+}
+
+export interface ParticipantPageDTO {
+  participants: ParticipantDTO[];
+  total: number;
+  page: number;
+  pages: number;
+}
+
+async function roster(): Promise<ParticipantPageDTO> {
+  const all: ParticipantDTO[] = [];
+  for (let page = 1; ; ++page) {
+    const batch = await requireJson<ParticipantPageDTO>(`/api/participants?per_page=100&page=${page}`);
+    if (!Array.isArray(batch.participants) || batch.page !== page || !Number.isInteger(batch.pages)) {
+      throw new Error('Invalid roster page');
+    }
+    all.push(...batch.participants);
+    if (page >= batch.pages) return { ...batch, participants: all };
+    if (!batch.participants.length) throw new Error('Incomplete roster');
+  }
+}
+
+// Navigation, the session guard and the visible form often mount together.
+// Share only the in-flight read so a sign-in or team change cannot go stale.
+let sessionRead: Promise<MeDTO | null> | undefined;
+function me(): Promise<MeDTO | null> {
+  return sessionRead ??= fetchJson<MeDTO | null>('/api/auth/me', null)
+    .finally(() => { sessionRead = undefined; });
 }
 
 /* ───────────────────────────────────────────────────────────── *
@@ -534,15 +628,7 @@ export class ApiError extends Error {
  * ───────────────────────────────────────────────────────────── */
 
 export const api = {
-  health: () =>
-    fetchJson<HealthDTO>('/api/health', {
-      status: 'ok',
-      version: '0.1.0',
-      event_id: 'demo',
-      event_state: 'OPEN',
-      persistent_storage: false,
-      db_ok: true,
-    }),
+  health,
 
   event: () => fetchJson<EventDTO | null>('/api/event', null),
 
@@ -561,7 +647,8 @@ export const api = {
 
   tracks: () => fetchJson<TrackDTO[]>('/api/tracks', []),
   phases: () => fetchJson<PhaseDTO[]>('/api/phases', []),
-  pages: () => fetchJson<PageDTO[]>('/api/pages', []),
+  pages: (visibleOnly = true) => fetchJson<PageDTO[]>(`/api/pages?visible_only=${visibleOnly}`, []),
+  pageBySlug: (slug: string) => requireJson<PageDTO>(`/api/pages/${encodeURIComponent(slug)}`),
 
   // ── admin content CRUD (tracks / phases / pages)
   createTrack: (input: { name: string; description?: string | null }) =>
@@ -659,14 +746,10 @@ export const api = {
       [],
     ),
 
-  participants: async (): Promise<ParticipantDTO[]> => {
-    // /api/participants is paginated: { participants, total, page, per_page, pages }
-    const wrapped = await fetchJson<{ participants?: ParticipantDTO[] }>(
-      '/api/participants?per_page=100',
-      { participants: [] },
-    );
-    return Array.isArray(wrapped.participants) ? wrapped.participants : [];
-  },
+  mySubmissions: () => fetchJson<SubmissionDTO[]>('/api/submissions/mine', []),
+
+  roster,
+  participants: () => roster().then((page) => page.participants).catch(() => [] as ParticipantDTO[]),
 
   // ── auth (form callers throw on failure)
   login: (password: string) =>
@@ -680,27 +763,25 @@ export const api = {
     ),
 
   // ── applications (the petition desk)
-  submitApplication: (input: {
+  submitApplication: (input: Partial<ApplicationPreferences> & {
     name: string;
     email: string;
     team?: string;
     project_interest?: string;
-  }) =>
-    requireJson<{ id: string; status: string }>('/api/applications', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    }),
+    presented_questions?: ApplicationQuestion[];
+  }, key: string) =>
+    createRecord<{ id: string; status: string }>('/api/applications', input, key,
+      (receipt) => receipt.status === 'pending'),
 
   // Public team roster — members by display name, no emails or invite codes.
   teams: () => fetchJson<TeamDTO[]>('/api/teams', []),
 
-  createTeam: (input: { display_name: string; affiliation?: string; links?: string[] }) =>
-    requireJson<{ id: string; display_name: string; invite_code: string }>('/api/teams', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    }),
+  createTeam: (input: { display_name: string; affiliation?: string; links?: string[] }, key: string) =>
+    createRecord<{ id: string; display_name: string; invite_code: string }>('/api/teams', input, key,
+      (team) => !!team.display_name?.trim() && !!team.invite_code?.trim()),
+
+  joinTeam: (inviteCode: string) =>
+    requireJson<TeamDTO>(`/api/teams/join?invite_code=${encodeURIComponent(inviteCode)}`, { method: 'POST' }),
 
   // Enlist an agent into a team — caller must be on the team and own the
   // agent (the keeper may enlist anywhere).
@@ -745,7 +826,7 @@ export const api = {
     ),
 
   approveApplication: (id: string) =>
-    requireJson<ApplicationDTO>(`/api/admin/applications/${id}/approve`, {
+    requireJson<ApplicationDTO & { user: ApplicationUserDTO & { access_password: string; is_waiting: boolean } }>(`/api/admin/applications/${id}/approve`, {
       method: 'POST',
     }),
 
@@ -764,12 +845,18 @@ export const api = {
   },
 
   regeneratePassword: (userId: string) =>
-    requireJson<AdminUserDTO>(`/api/admin/users/${userId}/regenerate-password`, {
+    requireJson<AdminUserDTO & { access_password: string; is_waiting: boolean }>(`/api/admin/users/${userId}/regenerate-password`, {
       method: 'POST',
     }),
 
-  me: () =>
-    fetchJson<MeDTO | null>('/api/auth/me', null),
+  me,
+
+  updatePublication: (body: { publish_profile: boolean; publish_portrait: boolean }) =>
+    requireJson<MeDTO>('/api/me/publication', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
 
   uploadPortrait: async (
     file: File,
@@ -857,11 +944,48 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  updateEventConfig: (body: Partial<EventConfig>) =>
+    requireJson<EventDTO>('/api/admin/event/config', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  extendWindow: (body: { action: EventAction; until: string; reason: string }) =>
+    requireJson<EventDTO>('/api/admin/event/extend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
   // ── admin console roll-ups (require_admin; null in demo / non-admin) ──
   // Server-authoritative aggregations. Returns null when the dedicated
   // endpoint is unreachable or the session isn't an admin, so callers can fall
   // back to client-side counts (demo mode) without throwing.
   adminDashboard: () => fetchJson<AdminDashboardDTO | null>('/api/admin/dashboard', null),
+
+  adminRoster: () => requireJson<AdminRosterDTO>('/api/admin/roster'),
+
+  attendance: (id: string, action: 'drop' | 'reinstate', reason: string) =>
+    requireJson<{ status: string; is_waiting: boolean }>(`/api/admin/roster/${id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action, reason }),
+    }),
+
+  moveMember: (member_id: string, team_id: string, reason: string) =>
+    requireJson<{ member_id: string; team_id: string }>('/api/admin/roster/move', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ member_id, team_id, reason }),
+    }),
+
+  transferCaptain: (teamId: string, member_id: string) =>
+    requireJson<{ status: string }>(`/api/teams/${teamId}/captain`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ member_id }),
+    }),
 
   adminScoringStatus: () =>
     fetchJson<ScoringStatusDTO | null>('/api/admin/scoring/status', null),
@@ -961,12 +1085,10 @@ export const api = {
     description?: string;
     result?: string;
     payload_json?: string;
-  }) =>
-    requireJson<SubmissionDTO>('/api/submissions', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+  }, key: string) =>
+    createRecord<SubmissionDTO>('/api/submissions', body, key,
+      (sub) => sub.status === 'draft' && Number.isInteger(sub.version) && sub.version > 0 &&
+        sub.participant_id === body.participant_id && sub.project_id === body.project_id),
 
   // ── scoring
   listScores: (submissionId: string) =>
@@ -987,11 +1109,12 @@ export const api = {
   },
 
   logout: async () => {
+    if (STATIC_DEMO) return;
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
         credentials: 'include',
-        headers: stageHeaders(),
+        headers: await stageHeaders(),
       });
     } catch {
       /* swallow — we'll reload anyway */
@@ -1005,17 +1128,27 @@ export const api = {
     track_id?: string;
     image?: string;
     proposed_by_participant_id: string;
-  }) =>
-    requireJson<ProjectDTO>('/api/projects', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+  }, key: string) =>
+    createRecord<ProjectDTO>('/api/projects', body, key,
+      (project) => !!project.title?.trim() && project.proposed_by_participant_id === body.proposed_by_participant_id),
 
-  // Public metadata for a submission's attachments — names and sizes, never
-  // blobs or paths. Owners stream the bytes via the gated download URL.
+  // Filenames and evidence are visible to the submitting participant and keepers.
   submissionFiles: (submissionId: string) =>
-    fetchJson<SubmissionFileDTO[]>(`/api/submissions/${submissionId}/files`, []),
+    requireJson<SubmissionFileDTO[]>(`/api/submissions/${submissionId}/files`),
+
+  uploadEvidence: (submissionId: string, file: File) => {
+    const form = new FormData();
+    // Browsers can report an empty or platform-specific type for these files.
+    const types: Record<string, string> = {
+      md: 'text/markdown', csv: 'text/csv', zip: 'application/zip', json: 'application/json',
+    };
+    const type = types[file.name.split('.').pop()?.toLowerCase() ?? ''];
+    const body = type && type !== file.type ? file.slice(0, file.size, type) : file;
+    form.append('file', body, file.name);
+    return requireJson<SubmissionFileDTO>(`/api/submissions/${submissionId}/files`, {
+      method: 'POST', body: form,
+    });
+  },
 
   deleteSubmissionFile: async (submissionId: string, fileId: string) => {
     await deleteVoid(`/api/submissions/${submissionId}/files/${fileId}`);

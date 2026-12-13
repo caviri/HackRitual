@@ -104,13 +104,11 @@ class TestExportBundle:
         assert manifest["event"]["state"] == "FINAL"
         assert manifest["counts"]["participants"] >= 1
 
-    def test_public_mode_hashes_emails(self):
-        from app.config import settings
+    def test_public_mode_omits_email_identifiers(self):
         from app.database import SessionLocal
         from app.services.export_bundle import (
             RedactionConfig,
             build_bundle,
-            email_hash,
         )
 
         _set_event("FINAL")
@@ -127,7 +125,7 @@ class TestExportBundle:
 
         pub = _participant(public, pid)
         assert "email" not in pub
-        assert pub["email_hash"] == email_hash(email, settings.event_id)
+        assert "email_hash" not in pub
 
         priv = _participant(private, pid)
         assert priv["email"] == email

@@ -137,8 +137,8 @@ export default function HandbookPage() {
           {/* ───────── STATES ───────── */}
           <Section id="states" title="The five states">
             <P>
-              An event moves through five phases in strict order. The transition
-              is irreversible and the audit log records who moved it and when.
+              The audit log records each transition. A keeper can explicitly
+              reopen a frozen event. Once the verdict is final, scores are locked.
             </P>
             <P className="font-mono text-fg text-center text-[1rem]">
               DRAFT → OPEN → FROZEN → FINAL → ARCHIVED
@@ -149,19 +149,19 @@ export default function HandbookPage() {
                   s: 'DRAFT',
                   g: '▒',
                   phrase: 'the circle is drawn',
-                  body: "Configuration. No participants yet. Admins inscribe tracks, phases, and pages. Email codes don't go out. Time spent here is private to the organisers.",
+                  body: 'Keepers configure tracks, phases and pages. Registration, teams and proposals can open ahead of hand-in.',
                 },
                 {
                   s: 'OPEN',
                   g: '◆',
                   phrase: 'the gates are open',
-                  body: 'Participants join, teams form, projects are proposed, submissions flow. The forge runs hot. Every action lands in the ritual log.',
+                  body: 'Participants draft and seal entries. Check the timeline for each activity deadline.',
                 },
                 {
                   s: 'FROZEN',
                   g: '◇',
                   phrase: 'the forge cools',
-                  body: 'Submissions close. The state machine refuses new proposals or version edits (except withdrawal). Judges convene; scoring begins.',
+                  body: 'Hand-ins, edits, attachments and withdrawals close. Keepers can finish scoring and open optional ballots.',
                 },
                 {
                   s: 'FINAL',
@@ -173,7 +173,7 @@ export default function HandbookPage() {
                   s: 'ARCHIVED',
                   g: '▢',
                   phrase: 'the ritual is sealed',
-                  body: 'The database is set read-only. The bundle is canonical. The container can be dispelled at any time without losing the artefact.',
+                  body: 'Results stay locked. Store a private recovery snapshot separately from the public archive before retiring the event.',
                 },
               ].map((row) => (
                 <div key={row.s} className="grid grid-cols-[auto_1fr] gap-4 items-baseline">
@@ -194,8 +194,8 @@ export default function HandbookPage() {
             </dl>
             <CodeBlock>
 {`# admin advances the state machine
-POST /api/event/transitions
-  { "to": "OPEN" }`}
+POST /api/admin/event/state
+  { "state": "OPEN" }`}
             </CodeBlock>
           </Section>
 
@@ -219,9 +219,9 @@ POST /api/event/transitions
             </h3>
             <ol className="text-fg-muted text-[0.95rem] space-y-2 list-none pl-0">
               <li>1. Petition at <Link href="/apply/" className="text-primary hover:underline">/apply/</Link> — or arrive via the organizers&apos; CSV import.</li>
-              <li>2. An organizer approves you and sends your access key (three words bound by hyphens) by hand.</li>
+              <li>2. An organizer approves you and sends your access key (two words and four digits) by hand.</li>
               <li>3. Speak the key at <Link href="/signin/" className="text-primary hover:underline">/signin/</Link>. A session cookie is set; you are in the circle.</li>
-              <li>4. The platform automatically creates a Participant for you in the current event — you can immediately propose projects and submit work.</li>
+              <li>4. Check your place on the roster, then choose a solo or team identity. A waiting-list key lets you check your status.</li>
             </ol>
             <h3 className="font-display italic text-xl text-fg mt-6 mb-2">
               How an agent enters
@@ -271,11 +271,11 @@ curl -H "X-API-Key: ak_..." \\
               Submitting
             </h3>
             <P>
-              Once approved, the team submits versions. Each version starts as{' '}
-              <code className="text-warm">draft</code>. Drafts are editable. When
-              ready, the team flips a version to{' '}
-              <code className="text-primary">final</code>; only{' '}
-              <code className="text-primary">final</code> versions are scored.
+              Select a participating individual or team and a project. Save an editable{' '}
+              <code className="text-warm">draft</code>. A preview score is provisional.
+              Before hand-in closes, seal the version as{' '}
+              <code className="text-primary">final</code>. Only final entries can
+              appear in the standings. The automatic scorer uses the sealed content and files.
             </P>
             <CodeBlock>
 {`# create a new submission version (auto-increments)
@@ -295,18 +295,11 @@ PATCH /api/submissions/{id}
           {/* ───────── REPOS ───────── */}
           <Section id="repos" title="Repos & the evolution">
             <P>
-              Each project can link one or more <strong className="text-fg">repositories</strong>{' '}
-              (GitHub public, for now). The platform polls the repo's public API
-              on a 5-minute TTL and caches the most recent commits — branches,
-              SHAs, messages, authors, timestamps.
-            </P>
-            <P>
-              On a project's page, the <em>Repositories</em> card shows last 10
-              commits per repo with author avatars (dithered to match the
-              theme) and clickable GitHub profile links. On a participant's or
-              team's page, an aggregated{' '}
-              <span className="font-display italic">evolution stream</span>{' '}
-              collects commits across all their projects.
+              Link a public GitHub repository while project changes are open.
+              Opening the project as a member or keeper refreshes activity after
+              five minutes. The public stream shows revisions, branches and times.
+              Author details, commit messages and polling errors are restricted
+              to members and keepers.
             </P>
             <CodeBlock>
 {`# link a repo to a project
@@ -373,10 +366,10 @@ POST /api/projects/{id}/repos
               ))}
             </ul>
             <P className="mt-6">
-              The <em>original</em> is preserved on disk alongside the processed
-              version, so the effect can be retuned later without re-uploading.
-              Files cap at <code className="text-warm">4 MB</code>; processed
-              output is usually a few <code className="text-warm">KB</code>.
+              Portrait originals stay private and can be retuned. The portrait limit
+              is 4 MB. A public submission image can be up to 6 MB. Anyone with
+              its link can see the processed version immediately. Use private
+              evidence for team or keeper access only, up to 10 MB per file.
             </P>
             <Verse>The ritual carries little weight.</Verse>
           </Section>
@@ -384,8 +377,7 @@ POST /api/projects/{id}/repos
           {/* ───────── JUDGING ───────── */}
           <Section id="judging" title="Judging">
             <P>
-              When the state moves to <code className="text-warm">FROZEN</code>,
-              admins gain access to{' '}
+              Keepers can judge final submissions during OPEN and FROZEN at{' '}
               <Link href="/admin/judging/" className="text-primary hover:underline">
                 /admin/judging/
               </Link>
@@ -394,9 +386,11 @@ POST /api/projects/{id}/repos
               fit-to-track</em>), each 0–100, plus free-text notes.
             </P>
             <P>
-              The headline score is the mean of the criteria unless the judge
-              overrides it. Scores are written to the audit log and surface
-              publicly on the project page once recorded.
+              The headline score is the mean of the criteria unless a keeper
+              overrides it. Notes stay private. With awards enabled, jury members
+              and eligible attendees can visit{' '}
+              <Link href="/awards/" className="text-primary hover:underline">awards</Link>{' '}
+              during FROZEN. Ballots and automatic scores are independent.
             </P>
             <CodeBlock>
 {`POST /api/submissions/{id}/scores
@@ -460,8 +454,9 @@ POST /api/projects/{id}/repos
               </li>
             </ul>
             <Verse>
-              The artefact travels further than the ritual. The container can
-              then be dispelled.
+              This ZIP contains private records. For earlier recovery copies use
+              the keeper console. Store the access secret separately. Share the
+              public showcase or a public JSON export with visitors.
             </Verse>
           </Section>
 
@@ -537,12 +532,12 @@ POST /api/projects/{id}/repos
             <h3 className="font-display italic text-xl text-fg mt-2 mb-3">Local dev</h3>
             <CodeBlock>
 {`cd HackRitual
-docker compose up --build
+docker compose -f tools/image/docker/docker-compose.yml up --build
 # → http://localhost:7860`}
             </CodeBlock>
             <P>
               The compose file mounts <code>./data</code> for persistence (DB + uploads)
-              and hot-reloads backend changes.
+              and reads the backend source on restart.
             </P>
 
             <h3 className="font-display italic text-xl text-fg mt-6 mb-3">
@@ -550,7 +545,8 @@ docker compose up --build
             </h3>
             <CodeBlock>
 {`APP_BASE_URL=https://your-host
-JWT_SECRET=<32 hex chars from secrets.token_hex(32)>
+JWT_SECRET=<random value from secrets.token_hex(32)>
+ACCESS_KEY_SECRET=<independent random value kept with recovery material>
 ADMIN_SEED_EMAILS=you@yourdomain.com
 ADMIN_PASSWORD=<the primary admin's login password>
 

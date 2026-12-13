@@ -9,7 +9,6 @@ worker, or inside a WASM sandbox.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -17,9 +16,9 @@ class ScoreResult:
     """The verdict of a single scoring run."""
 
     score_value: float
-    breakdown: Optional[dict] = None  # optional per-criterion detail
-    status: str = "scored"            # "scored" | "failed"
-    error: Optional[str] = None
+    breakdown: dict | None = None  # optional per-criterion detail
+    status: str = "scored"  # "scored" | "failed"
+    error: str | None = None
 
 
 class BaseScorer:

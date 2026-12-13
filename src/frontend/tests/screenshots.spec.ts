@@ -6,8 +6,8 @@ import * as path from 'path';
  * Screenshot battery — every route × every stage × every theme.
  *
  * Writes PNGs to tests/__screenshots__/ so the gallery survives across runs.
- * The harness is intentionally smoke-style: load the page, wait for any
- * network to settle, snapshot. No assertions about pixels — yet.
+ * Run against an explicit static demo or a server with demo stages enabled.
+ * Verify the requested stage and theme after hydration before capturing pixels.
  */
 
 const ROUTES = [
@@ -22,7 +22,7 @@ const ROUTES = [
   '/submissions/',
   '/timeline/',
   '/tracks/data-science/',
-  '/pages/rites/',
+  '/pages/',
   '/admin/',
   '/admin/tracks/',
   '/admin/phases/',
@@ -62,15 +62,24 @@ for (const route of ROUTES) {
       const name = `${slug}__${stage}__${theme}.png`;
 
       test(`${route} · ${stage} · ${theme}`, async ({ page }) => {
-        await page.goto(`${route}?stage=${stage}`);
+        const errors: string[] = [];
+        page.on('pageerror', (error) => errors.push(error.message));
+        const response = await page.goto(`${route}?stage=${stage}`);
+        expect(response?.status()).toBe(200);
         await applyTheme(page, theme);
-        await page.reload(); // theme attribute survives via localStorage
+        expect((await page.reload())?.status()).toBe(200);
+        await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+        await expect(page.getByRole('button', { name: new RegExp(`^${stage}$`, 'i') }))
+          .toHaveAttribute('aria-pressed', 'true');
+        await expect(page.locator('main')).toBeVisible();
+        await expect(page.locator('main')).toContainText(/\S/);
         await settle(page);
+        await expect(page.locator('main')).not.toContainText(/application error|page could not be found/i);
         await page.screenshot({
           path: path.join(OUT, name),
           fullPage: true,
         });
-        expect(true).toBe(true);
+        expect(errors).toEqual([]);
       });
     }
   }

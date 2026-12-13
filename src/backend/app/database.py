@@ -119,6 +119,19 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def reserve_write(db: Session) -> None:
+    """Take SQLite's writer slot before making a decision based on a read.
+
+    In sqlite3's legacy transaction mode SELECT starts a SQLAlchemy transaction
+    but no SQLite transaction. BEGIN IMMEDIATE serializes the check and write
+    with other requests, including the scheduler. A previous flush may already
+    own the slot. The caller remains responsible for commit or rollback.
+    """
+    connection = db.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def check_db() -> bool:
     """Return True if the primary DB is reachable (used by health endpoint)."""
     try:

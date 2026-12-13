@@ -2,7 +2,7 @@
 Authentication service — the forge of identity.
 
 Responsibilities:
-- Access-password login (lookup on the unique `users.access_password` column)
+- Access-password login via a unique keyed verifier
 - In-memory per-IP throttling of failed login attempts
 - JWT creation and decoding
 """
@@ -79,13 +79,13 @@ def get_user_by_password(db: Session, raw: str) -> User | None:
     users (e.g. pre-migration accounts) can never match.
     """
     from app.models.user import User
+    from app.services.passwords import access_key_verifier
 
-    password = (raw or "").strip().lower()
-    if not password:
+    if not raw or not raw.strip():
         return None
     return (
         db.query(User)
-        .filter(User.access_password == password, User.status == "active")
+        .filter(User.access_key_verifier == access_key_verifier(raw), User.status == "active")
         .first()
     )
 

@@ -19,7 +19,6 @@ import json
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -39,18 +38,22 @@ from app.schemas.agents import (
     AgentSubmissionCreate,
     AgentSubmissionStatus,
 )
-from app.schemas.leaderboard import (
-    LeaderboardEntry,
-    LeaderboardParticipant,
-    LeaderboardResponse,
-)
-from app.schemas.projects import SubmissionResponse
+from app.schemas.leaderboard import LeaderboardResponse
+from app.schemas.projects import SubmissionCreate, SubmissionResponse
 from app.services import submissions as submission_rules
 from app.services.agents import agent_participant, link_agent_participant
 from app.services.audit import log_action
-from app.services.event import get_event, load_config
-from app.services.leaderboard import build_leaderboard
-from app.services.scoring_service import active_score, score_submission
+from app.services.capacity import require_confirmed
+from app.services.event import (
+    event_actions,
+    event_for_write,
+    get_event,
+    is_gathering,
+    load_config,
+    require_registration,
+)
+from app.services.receipts import IdempotencyKey, RequestReceipt
+from app.services.scoring_service import active_score
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 self_router = APIRouter(prefix="/api/agent", tags=["agents"])
@@ -129,7 +132,8 @@ def create_agent(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> AgentCreatedResponse:
-    # Self-service agent creation is gated by the event's agent policy.
+    require_registration(db)
+    require_confirmed(db, user)
     if load_config(get_event(db)).get("agent_policy") != "allowed":
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
@@ -145,7 +149,7 @@ def create_agent(
     db.add(agent)
     db.flush()
     # An agent is a first-class participant — give it one so it can compete.
-    link_agent_participant(db, agent)
+    participant = link_agent_participant(db, agent)
     log_action(
         db,
         "agent.created",
@@ -158,6 +162,7 @@ def create_agent(
     db.refresh(agent)
     return AgentCreatedResponse(
         agent=_agent_to_response(agent, db, key_plain=plain),
+        participant_id=participant.id,
         api_key=plain,
     )
 
@@ -187,6 +192,7 @@ def rotate_agent_key(
     db.refresh(agent)
     return AgentCreatedResponse(
         agent=_agent_to_response(agent, db, key_plain=plain),
+        participant_id=linked.id if (linked := agent_participant(db, agent)) else None,
         api_key=plain,
     )
 
@@ -275,15 +281,18 @@ def agent_me(
 )
 def agent_create_submission(
     body: AgentSubmissionCreate,
+    request_key: IdempotencyKey = None,
     db: Session = Depends(get_db),
     actor: Actor = Depends(get_current_actor),
 ) -> Submission:
     """Submit as an agent. Same gating, limits, and scoring as humans."""
     agent = _require_agent(actor)
-    participant = link_agent_participant(db, agent)
-
+    receipt = RequestReceipt.start(db, request_key, f"agent:{actor.id}", "agent-submission", body)
+    if previous := receipt.replay(db, Submission):
+        submission_rules.assert_can_act_on(db, actor, previous)
+        return previous
     submission_rules.require_open(db)
-    submission_rules.enforce_submission_limit(db, participant.id)
+    participant = link_agent_participant(db, agent)
 
     # Resolve the project: an explicit one, or the agent's own default.
     if body.project_id:
@@ -302,6 +311,8 @@ def agent_create_submission(
             .first()
         )
         if project is None:
+            if not event_actions(db, get_event(db))["propose"]:
+                raise HTTPException(409, "Choose an existing project. Proposals are closed.")
             project = Project(
                 event_id=settings.event_id,
                 proposed_by_participant_id=participant.id,
@@ -312,38 +323,15 @@ def agent_create_submission(
             db.add(project)
             db.flush()
 
-    existing_max = (
-        db.query(func.coalesce(func.max(Submission.version), 0))
-        .filter(
-            Submission.project_id == project.id,
-            Submission.participant_id == participant.id,
-        )
-        .scalar()
-    )
-    sub = Submission(
-        event_id=settings.event_id,
+    draft = SubmissionCreate(
         project_id=project.id,
         participant_id=participant.id,
-        version=(existing_max or 0) + 1,
         title=body.title,
         description=body.description,
         result=body.result,
         payload_json=json.dumps(body.payload) if body.payload is not None else None,
-        status="draft",
     )
-    db.add(sub)
-    db.flush()
-    if load_config(get_event(db)).get("auto_score"):
-        score_submission(db, sub.id)
-    from app.services import metrics_service
-
-    metrics_service.increment(db, "agent_submissions_count")
-    log_action(db, "submission.offered", target_type="submission",
-               target_id=sub.id,
-               metadata={"title": sub.title, "version": sub.version})
-    db.commit()
-    db.refresh(sub)
-    return sub
+    return submission_rules.offer(db, actor, draft, receipt)
 
 
 @self_router.get(
@@ -378,29 +366,10 @@ def agent_leaderboard(
     actor: Actor = Depends(get_current_actor),
 ) -> LeaderboardResponse:
     """The public leaderboard, reached with an API key."""
+    from app.routers.scores import get_leaderboard
+
     _require_agent(actor)
-    event = get_event(db)
-    mode = load_config(event).get("leaderboard_mode", "best")
-    rows = build_leaderboard(db, event.id, mode=mode)
-    return LeaderboardResponse(
-        event_id=event.id,
-        event_state=event.state,
-        leaderboard_mode=mode,
-        entries=[
-            LeaderboardEntry(
-                rank=i + 1,
-                participant=LeaderboardParticipant(
-                    id=r.participant.id,
-                    display_name=r.participant.display_name,
-                    type=r.participant.type,
-                ),
-                score=r.score,
-                submission_count=r.submission_count,
-                last_submission_at=r.last_submission_at,
-            )
-            for i, r in enumerate(rows)
-        ],
-    )
+    return get_leaderboard(db=db)
 
 
 # ─── Admin agent management (/api/admin/agents) ──────────────────────────────
@@ -415,6 +384,8 @@ def admin_create_agent(
     admin: User = Depends(require_admin),
 ) -> AgentCreatedResponse:
     """Admin mints an agent, optionally on behalf of a user. Bypasses policy."""
+    if not is_gathering(event_for_write(db)):
+        raise HTTPException(409, "Agent admission is closed.")
     if body.owner_user_id and db.get(User, body.owner_user_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "owner user not found")
     plain = _mint_key()
@@ -426,7 +397,7 @@ def admin_create_agent(
     )
     db.add(agent)
     db.flush()
-    link_agent_participant(db, agent)
+    participant = link_agent_participant(db, agent)
     log_action(
         db,
         "agent.created",
@@ -439,6 +410,7 @@ def admin_create_agent(
     db.refresh(agent)
     return AgentCreatedResponse(
         agent=_agent_to_response(agent, db, key_plain=plain),
+        participant_id=participant.id,
         api_key=plain,
     )
 

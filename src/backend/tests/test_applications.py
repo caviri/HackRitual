@@ -17,6 +17,13 @@ import uuid
 
 import pytest
 
+from tests.test_event import _reset_event
+
+
+@pytest.fixture(autouse=True)
+def open_intake():
+    _reset_event("OPEN")
+
 
 def _admin_cookie():
     from app.database import SessionLocal
@@ -142,6 +149,7 @@ async def test_approve_creates_user_with_password(client):
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "approved"
+    assert "no-store" in resp.headers["cache-control"]
     assert body["user"] is not None
     assert re.fullmatch(r"[a-z]+-[a-z]+-\d{4}", body["user"]["access_password"])
     assert body["user"]["display_name"] == "Mira Vale"
@@ -226,9 +234,36 @@ async def test_regenerate_password_rotates_credential(client):
         f"/api/admin/users/{user['id']}/regenerate-password", cookies={"session": cookie}
     )
     assert resp.status_code == 200
+    assert "no-store" in resp.headers["cache-control"]
     new_password = resp.json()["access_password"]
     assert new_password != old_password
     assert re.fullmatch(r"[a-z]+-[a-z]+-\d{4}", new_password)
+
+    # A keeper can look up the person again, never either form of the credential.
+    from app.database import SessionLocal
+    from app.models.user import User
+    from app.services.passwords import access_key_verifier
+
+    with SessionLocal() as db:
+        verifier = db.get(User, user["id"]).access_key_verifier
+        assert verifier == access_key_verifier(new_password)
+        assert old_password not in verifier and new_password not in verifier
+    for url in (
+        "/api/admin/applications?status=approved",
+        f"/api/admin/users?search={user['email']}",
+        f"/api/admin/users/{user['id']}",
+    ):
+        fetched = await client.get(url, cookies={"session": cookie})
+        assert fetched.status_code == 200
+        assert user["id"] in fetched.text
+        for hidden in (
+            "access_password",
+            "access_key_verifier",
+            old_password,
+            new_password,
+            verifier,
+        ):
+            assert hidden not in fetched.text
 
     # Old credential is dead; new one works.
     assert (

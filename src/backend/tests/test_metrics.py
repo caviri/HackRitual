@@ -201,3 +201,5 @@ class TestPrivacyEndpoint:
         assert body["cookies"]["count"] == 1
         assert body["ip_addresses"]["stored_in_db"] is False
         assert "collects" in body and "retention" in body
+        assert "Private evidence" in body["publication"]["evidence"]
+        assert "excludes account emails" in body["retention"]["export_public"]

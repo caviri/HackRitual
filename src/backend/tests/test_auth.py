@@ -26,12 +26,13 @@ import pytest
 
 def _make_user(db, password: str, role: str = "user", status: str = "active"):
     from app.models.user import User
+    from app.services.passwords import access_key_verifier
 
     user = User(
         email=f"u_{uuid.uuid4()}@test.local",
         role=role,
         status=status,
-        access_password=password,
+        access_key_verifier=access_key_verifier(password),
     )
     db.add(user)
     db.commit()
@@ -55,13 +56,16 @@ def test_generate_password_format():
         assert re.fullmatch(r"[a-z]+-[a-z]+-\d{4}", pw), pw
 
 
-def test_generate_unique_password_avoids_collisions(_set_env):
+def test_generate_unique_password_avoids_collisions(_set_env, monkeypatch):
     from app.database import SessionLocal
-    from app.services.passwords import generate_unique_password
+    from app.services import passwords
 
+    used, fresh = _unique_password(), _unique_password()
+    candidates = iter([used, fresh])
+    monkeypatch.setattr(passwords, "generate_password", lambda: next(candidates))
     with SessionLocal() as db:
-        pws = {generate_unique_password(db) for _ in range(10)}
-    assert len(pws) == 10
+        _make_user(db, used)
+        assert passwords.generate_unique_password(db) == fresh
 
 
 # ------------------------------------------------------------------ #

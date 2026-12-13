@@ -296,10 +296,15 @@ def build_stage(stage: str, force: bool = False) -> bool:
     if os.path.exists(path) and not force:
         try:
             with open(_fingerprint_path(stage)) as fh:
-                if fh.read().strip() == fingerprint:
-                    return False
+                current = fh.read().strip() == fingerprint
         except OSError:
-            pass
+            current = False
+        if current:
+            # The primary keeper's recovery password also applies to reused snapshots.
+            with get_sessionmaker(stage)() as db:
+                seed_admin_users(db)
+                db.commit()
+            return False
         logger.info("Demo stage snapshot outdated — rebuilding", extra={"stage": stage})
 
     started = time.monotonic()

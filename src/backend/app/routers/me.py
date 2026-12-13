@@ -1,143 +1,140 @@
-"""Self endpoints — things the bearer can do to their own identity.
-
-POST /api/me/portrait
-  Multipart upload of a portrait image plus optional effect/contrast/brightness/scale
-  parameters. The original is preserved on disk so the user can re-tune the
-  effect later without re-uploading.
-
-PATCH /api/me/portrait
-  Same as POST but without a new file — only re-applies the chosen effect
-  parameters against the previously-uploaded original.
-
-The ritual carries little weight: portraits are dithered to small two-tone
-PNGs (typically a few KB) and stored only for the life of this container.
-"""
+"""Portraits keep the source private and publish a processed PNG."""
 
 from __future__ import annotations
 
-import hashlib
-import shutil
-from pathlib import Path
+import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import get_db
+from app.database import get_db, reserve_write
+from app.middleware.actor import Actor, get_optional_actor
 from app.middleware.auth import get_current_user
+from app.middleware.uploads import IMAGE_TYPES, PORTRAIT_LIMIT, read_upload, validate_contents
 from app.models.user import User
-from app.schemas.auth import MeResponse, PortraitInfo
+from app.schemas.auth import MeResponse, PublicationUpdate
 from app.services import images as image_service
+from app.services.audit import log_action
+from app.services.profile import profile_response
+from app.utils.files import is_public_image, new_uploads, storage_lock, storage_path
 
 router = APIRouter(prefix="/api/me", tags=["me"])
 
-ALLOWED_MIME = {"image/png", "image/jpeg", "image/webp", "image/gif"}
-MAX_BYTES = 4 * 1024 * 1024  # 4 MB — keep the ritual light
+portrait_router = APIRouter(include_in_schema=False)
 
 
-def _portrait_root(user_id: str) -> Path:
-    """The directory holding a user's portrait files."""
-    return Path(settings.upload_dir) / "portraits" / user_id
-
-
-def _build_me_response(user: User) -> MeResponse:
-    portrait: PortraitInfo | None = None
-    if user.portrait_path:
-        portrait = PortraitInfo(
-            url=f"/uploads/{user.portrait_path}",
-            effect=user.portrait_effect,
-            contrast=user.portrait_contrast,
-            brightness=user.portrait_brightness,
-            scale=user.portrait_scale,
-        )
-    return MeResponse(
-        id=user.id,
-        email=user.email,
-        role=user.role,
-        display_name=user.display_name,
-        participant=None,
-        portrait=portrait,
+@portrait_router.get("/uploads/portraits/{user_id}/{filename}")
+def get_portrait(
+    user_id: str,
+    filename: str,
+    db: Session = Depends(get_db),
+    actor: Actor | None = Depends(get_optional_actor),
+) -> FileResponse:
+    """A copied portrait URL respects revocation, replacement and deletion."""
+    path = f"portraits/{user_id}/{filename}"
+    user = db.get(User, user_id)
+    owner = actor and actor.user and actor.user.id == user_id
+    if (
+        not user
+        or user.portrait_path != path
+        or not is_public_image(path)
+        or not (owner or (user.publish_portrait and user.status == "active"))
+    ):
+        raise HTTPException(404, "portrait not found")
+    source = storage_path(settings.upload_dir, path)
+    if not source.is_file():
+        raise HTTPException(404, "portrait not found")
+    return FileResponse(
+        source, media_type="image/png", headers={"Cache-Control": "private, no-store"}
     )
+
+
+@router.patch("/publication", response_model=MeResponse)
+def update_publication(
+    body: PublicationUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> MeResponse:
+    """Change either publication choice independently, including after the event."""
+    changes = body.model_dump(exclude_none=True)
+    if not changes:
+        raise HTTPException(422, "Specify a publication preference.")
+    reserve_write(db)
+    db.refresh(user)
+    for key, enabled in changes.items():
+        setattr(user, key, enabled)
+    log_action(
+        db,
+        "user.publication_changed",
+        actor_id=user.id,
+        target_type="user",
+        target_id=user.id,
+        metadata=changes,
+    )
+    db.commit()
+    return profile_response(db, user)
 
 
 def _process_and_save(
     user: User,
     db: Session,
-    effect: str,
+    effect: image_service.ImageEffect,
     contrast: float,
     brightness: int,
     scale: float,
-    new_original_bytes: bytes | None = None,
-    new_original_suffix: str | None = None,
-) -> User:
-    """Run the image pipeline and persist the result.
+    new_original: bytes | None = None,
+    suffix: str | None = None,
+) -> MeResponse:
+    with storage_lock:
+        db.refresh(user)
+        old_image = user.portrait_path
+        old_source = user.portrait_original_path
+        if new_original is not None:
+            raw = new_original
+        else:
+            if not old_source:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, "no portrait uploaded yet")
+            source = storage_path(settings.private_upload_dir, old_source)
+            if not source.is_file():
+                raise HTTPException(status.HTTP_410_GONE, "previous portrait file is missing")
+            with source.open("rb") as stream:
+                raw = stream.read(PORTRAIT_LIMIT + 1)
+            if len(raw) > PORTRAIT_LIMIT:
+                raise HTTPException(413, "previous portrait exceeds the size limit")
+            mime = next((k for k, v in IMAGE_TYPES.items() if source.suffix == f".{v}"), "")
+            validate_contents(raw, mime)
 
-    If new_original_bytes is supplied the previous original is replaced.
-    Otherwise the existing original is re-processed with the new parameters.
-    """
-    root = _portrait_root(user.id)
-    root.mkdir(parents=True, exist_ok=True)
-
-    if new_original_bytes is not None:
-        for old in root.glob("original.*"):
-            try:
-                old.unlink()
-            except OSError:
-                pass
-        original_path = root / f"original.{new_original_suffix or 'png'}"
-        original_path.write_bytes(new_original_bytes)
-        source_bytes = new_original_bytes
-        user.portrait_original_path = original_path.relative_to(
-            Path(settings.upload_dir)
-        ).as_posix()
-    else:
-        if not user.portrait_original_path:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                "no portrait uploaded yet — supply a file first",
-            )
-        source = Path(settings.upload_dir) / user.portrait_original_path
-        if not source.exists():
-            raise HTTPException(
-                status.HTTP_410_GONE, "previous portrait file is missing"
-            )
-        source_bytes = source.read_bytes()
-
-    processed = image_service.process(
-        source_bytes,
-        effect,  # type: ignore[arg-type]
-        contrast=contrast,
-        brightness=brightness,
-        scale=scale,
-    )
-    digest = hashlib.sha256(processed).hexdigest()
-    processed_name = f"processed-{digest[:12]}.png"
-    processed_path = root / processed_name
-
-    for old in root.glob("processed-*.png"):
-        if old.name == processed_name:
-            continue
-        try:
-            old.unlink()
-        except OSError:
-            pass
-
-    processed_path.write_bytes(processed)
-
-    user.portrait_path = processed_path.relative_to(Path(settings.upload_dir)).as_posix()
-    user.portrait_effect = effect
-    user.portrait_contrast = float(contrast)
-    user.portrait_brightness = int(brightness)
-    user.portrait_scale = float(scale)
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-    return user
+        processed = image_service.process(
+            raw, effect, contrast=contrast, brightness=brightness, scale=scale
+        )
+        # Use fresh names so failed writes and rollbacks preserve both old files.
+        prefix = f"portraits/{user.id}"
+        version = uuid.uuid4().hex
+        with new_uploads() as write:
+            if new_original is not None:
+                original = f"{prefix}/original-{version}.{suffix}"
+                write(storage_path(settings.private_upload_dir, original), raw)
+                user.portrait_original_path = original
+            public = f"{prefix}/processed-{version}.png"
+            write(storage_path(settings.upload_dir, public), processed)
+            user.portrait_path = public
+            user.portrait_effect = effect
+            user.portrait_contrast = contrast
+            user.portrait_brightness = brightness
+            user.portrait_scale = scale
+            db.commit()
+        if old_image:
+            storage_path(settings.upload_dir, old_image).unlink(missing_ok=True)
+        if old_source and new_original is not None:
+            storage_path(settings.private_upload_dir, old_source).unlink(missing_ok=True)
+        return profile_response(db, user)
 
 
 @router.post("/portrait", response_model=MeResponse)
-async def upload_portrait(
+def upload_portrait(
     file: UploadFile = File(...),
     effect: Literal["none", "dither", "halftone"] = Form("dither"),
     contrast: float = Form(1.8, ge=0.5, le=3.0),
@@ -146,34 +143,11 @@ async def upload_portrait(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> MeResponse:
-    if file.content_type not in ALLOWED_MIME:
-        raise HTTPException(
-            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            f"only images allowed ({sorted(ALLOWED_MIME)})",
-        )
-    raw = await file.read()
-    if not raw:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "empty upload")
-    if len(raw) > MAX_BYTES:
-        raise HTTPException(
-            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            f"the ritual carries little weight — max {MAX_BYTES // 1024 // 1024} MB",
-        )
-
-    ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}[
-        file.content_type
-    ]
-    updated = _process_and_save(
-        user,
-        db,
-        effect=effect,
-        contrast=contrast,
-        brightness=brightness,
-        scale=scale,
-        new_original_bytes=raw,
-        new_original_suffix=ext,
+    raw = read_upload(file, PORTRAIT_LIMIT, IMAGE_TYPES)
+    validate_contents(raw, file.content_type)
+    return _process_and_save(
+        user, db, effect, contrast, brightness, scale, raw, IMAGE_TYPES[file.content_type]
     )
-    return _build_me_response(updated)
 
 
 @router.patch("/portrait", response_model=MeResponse)
@@ -186,15 +160,7 @@ def retune_portrait(
     user: User = Depends(get_current_user),
 ) -> MeResponse:
     """Re-process the previously uploaded original with new parameters."""
-    updated = _process_and_save(
-        user,
-        db,
-        effect=effect,
-        contrast=contrast,
-        brightness=brightness,
-        scale=scale,
-    )
-    return _build_me_response(updated)
+    return _process_and_save(user, db, effect, contrast, brightness, scale)
 
 
 @router.delete("/portrait", response_model=MeResponse)
@@ -202,17 +168,19 @@ def remove_portrait(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> MeResponse:
-    """Dispel the portrait. The directory and its files are removed."""
-    root = _portrait_root(user.id)
-    if root.exists():
-        shutil.rmtree(root, ignore_errors=True)
-    user.portrait_path = None
-    user.portrait_original_path = None
-    user.portrait_effect = None
-    user.portrait_contrast = None
-    user.portrait_brightness = None
-    user.portrait_scale = None
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-    return _build_me_response(user)
+    """Dispel the portrait and remove both files after the record is saved."""
+    with storage_lock:
+        db.refresh(user)
+        public, original = user.portrait_path, user.portrait_original_path
+        user.portrait_path = None
+        user.portrait_original_path = None
+        user.portrait_effect = None
+        user.portrait_contrast = None
+        user.portrait_brightness = None
+        user.portrait_scale = None
+        db.commit()
+        if public:
+            storage_path(settings.upload_dir, public).unlink(missing_ok=True)
+        if original:
+            storage_path(settings.private_upload_dir, original).unlink(missing_ok=True)
+        return profile_response(db, user)

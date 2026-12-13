@@ -8,6 +8,7 @@ from app.models.participant import Participant
 from app.models.participant_member import ParticipantMember
 from app.models.user import User
 from app.schemas.participants import ParticipantCreate, ParticipantUpdate
+from app.services.capacity import admit, require_confirmed, require_team_room
 
 
 def generate_invite_code(length: int = 8) -> str:
@@ -41,12 +42,12 @@ def create_solo_participant(
         .filter(
             ParticipantMember.user_id == user.id,
             Participant.type == "human",
-            Participant.status == "active",
+            Participant.event_id == event_id,
         )
         .first()
     )
     if existing:
-        raise ValueError("User already has an active solo participant")
+        raise ValueError("User already has a solo participant")
 
     participant = Participant(
         event_id=event_id,
@@ -56,6 +57,7 @@ def create_solo_participant(
         links_json=None if not data.links else str(data.links),
         status="active",
     )
+    admit(db, participant)
     db.add(participant)
     db.flush()
 
@@ -84,7 +86,8 @@ def create_team(
     invite_code = generate_invite_code()
     while db.query(Participant).filter(Participant.invite_code == invite_code).first():
         invite_code = generate_invite_code()
-    
+
+    require_confirmed(db, user)
     team = Participant(
         event_id=event_id,
         type="team",
@@ -128,6 +131,8 @@ def join_team(
     team: Participant,
 ) -> ParticipantMember:
     """Add a user to a team."""
+    require_confirmed(db, user)
+    require_team_room(db, team)
     # Check if user is already a member
     existing = (
         db.query(ParticipantMember)
@@ -156,6 +161,7 @@ def add_agent_to_team(
 ) -> ParticipantMember:
     """Enlist an agent into a team. The membership row carries agent_id
     instead of user_id; role is always 'agent'."""
+    require_team_room(db, team)
     existing = (
         db.query(ParticipantMember)
         .filter(
@@ -287,6 +293,7 @@ def list_participants(
     query = db.query(Participant).filter(
         Participant.event_id == event_id,
         Participant.status == status,
+        Participant.is_waiting.is_(False),
     )
     
     if participant_type:
@@ -294,8 +301,10 @@ def list_participants(
     
     total = query.count()
     offset = (page - 1) * per_page
-    participants = query.offset(offset).limit(per_page).all()
-    
+    participants = (
+        query.order_by(Participant.created_at, Participant.id).offset(offset).limit(per_page).all()
+    )
+
     return participants, total
 
 

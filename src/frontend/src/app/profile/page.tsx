@@ -157,8 +157,8 @@ export default function ProfilePage() {
     <>
       <PageHeader
         prompt="ritual.profile()"
-        title="Your Portrait"
-        subtitle="Press your face into the ritual. Pick a treatment, tune the weight, save."
+        title="Your profile"
+        subtitle="Choose what the public sees and prepare your portrait."
         chip={me.role === 'admin' ? '✦ admin' : '◆ participant'}
         back="/overview/"
         backLabel="overview"
@@ -179,7 +179,7 @@ export default function ProfilePage() {
               // eslint-disable-next-line @next/next/no-img-element
               <img
                 src={portraitUrl}
-                alt={me.email}
+                alt="Your portrait"
                 className="w-full h-full object-cover"
                 style={{
                   imageRendering: showingNewFile ? 'auto' : 'pixelated',
@@ -210,13 +210,25 @@ export default function ProfilePage() {
 
         {/* RIGHT — controls */}
         <div className="space-y-8">
+          <VisibilitySettings key={me.id} me={me} onSaved={setMe} busy={busy} onBusy={setBusy} />
+
+          <h2 className="font-display text-3xl italic">Portrait</h2>
           {/* file pickup zone */}
           <div
+            role="button"
+            tabIndex={0}
+            aria-label="Choose a portrait image"
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                fileInput.current?.click();
+              }
+            }}
             onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
             onDragLeave={() => setDragging(false)}
             onDrop={onDrop}
             onClick={() => fileInput.current?.click()}
-            className={`ascii-frame px-5 py-8 text-center cursor-pointer transition-colors ${
+            className={`ascii-frame px-5 py-8 text-center cursor-pointer transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
               dragging ? 'border-primary' : ''
             }`}
           >
@@ -305,24 +317,19 @@ export default function ProfilePage() {
             />
           </div>
 
-          {/* disclaimer */}
-          <div className="ascii-frame p-4 font-mono text-[0.76rem] text-fg-muted leading-relaxed">
-            <p>
-              <span className="text-warm">▒ a note on weight.</span> The ritual carries little.
-              Portraits are dithered to a few kilobytes of two-tone PNG, stored only for the
-              life of this container. When the ritual is dispelled, your portrait dispels with
-              it. Bring nothing you would not gladly leave behind.
-            </p>
-          </div>
+          <p className="ritual text-fg-muted text-[0.96rem]">
+            The original stays private so you can change the effect later. Only the
+            processed portrait can appear on the public site.
+          </p>
 
           {/* status */}
           {error && (
-            <p className="ascii-frame !border-danger px-3 py-2 font-mono text-[0.78rem] text-danger">
+            <p role="alert" className="ascii-frame !border-danger px-3 py-2 font-mono text-[0.78rem] text-danger">
               ✕ {error}
             </p>
           )}
           {flash && (
-            <p className="ascii-frame px-3 py-2 font-mono text-[0.78rem] text-primary">
+            <p role="status" className="ascii-frame px-3 py-2 font-mono text-[0.78rem] text-primary">
               ◆ {flash}
             </p>
           )}
@@ -341,6 +348,71 @@ export default function ProfilePage() {
         </div>
       </section>
     </>
+  );
+}
+
+function VisibilitySettings({ me, onSaved, busy, onBusy }: {
+  me: MeDTO;
+  onSaved: (user: MeDTO) => void;
+  busy: boolean;
+  onBusy: (value: boolean) => void;
+}) {
+  const [profile, setProfile] = useState(!!me.publish_profile);
+  const [portrait, setPortrait] = useState(!!me.publish_portrait);
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const changed = profile !== !!me.publish_profile || portrait !== !!me.publish_portrait;
+
+  async function saveVisibility() {
+    onBusy(true);
+    setStatus('saving');
+    try {
+      const next = await api.updatePublication({
+        publish_profile: profile,
+        publish_portrait: portrait,
+      });
+      if (next.id !== me.id || next.publish_profile !== profile || next.publish_portrait !== portrait) {
+        throw new Error('Unconfirmed update');
+      }
+      onSaved(next);
+      setStatus('saved');
+    } catch {
+      setStatus('error');
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  return (
+    <fieldset disabled={busy} className="min-w-0 space-y-4 border-b border-rule pb-7">
+      <legend className="font-display text-3xl italic">Public visibility</legend>
+      <p className="ritual text-fg-muted">
+        Without a display name, your work appears under an alias. Team names and
+        final submissions stay public.
+      </p>
+      <label className="flex items-start gap-3 cursor-pointer">
+        <input type="checkbox" className="mt-1 h-4 w-4 accent-primary" checked={profile}
+          onChange={(event) => { setProfile(event.target.checked); setStatus('idle'); }} />
+        Show my display name and affiliation
+      </label>
+      <label className="flex items-start gap-3 cursor-pointer">
+        <input type="checkbox" className="mt-1 h-4 w-4 accent-primary" checked={portrait}
+          onChange={(event) => { setPortrait(event.target.checked); setStatus('idle'); }} />
+        Show my processed portrait
+      </label>
+      <p className="ritual text-fg-muted text-[0.96rem]">
+        Changes apply to the live event and future exports. Previously downloaded
+        copies stay as they were.
+      </p>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" className="btn" disabled={busy || !changed} onClick={saveVisibility}>
+          {status === 'saving' ? 'Saving…' : 'Save visibility'}
+        </button>
+        {status === 'saved' && <span role="status" className="text-primary">Visibility saved.</span>}
+        {status === 'error' && (
+          <span role="alert" className="text-danger">We could not confirm the change. Try saving again.</span>
+        )}
+      </div>
+    </fieldset>
   );
 }
 

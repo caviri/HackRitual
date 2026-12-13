@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.event import dump_config, get_event, load_config
+from app.utils.files import atomic_write
 
 WASM_MAGIC = b"\x00asm"
 
@@ -39,8 +41,7 @@ def save_wasm(data: bytes) -> tuple[str, str]:
     sha = hashlib.sha256(data).hexdigest()
     path = wasm_path_for(sha)
     if not os.path.exists(path):
-        with open(path, "wb") as f:
-            f.write(data)
+        atomic_write(Path(path), data)
     return sha, path
 
 
@@ -52,7 +53,7 @@ def get_active_scorer(db: Session) -> dict | None:
     return load_config(get_event(db)).get("scorer")
 
 
-def set_active_scorer(db: Session, scorer: dict | None) -> None:
+def set_active_scorer(db: Session, scorer: dict | None, *, commit: bool = True) -> None:
     event = get_event(db)
     config = load_config(event)
     if scorer is None:
@@ -60,7 +61,8 @@ def set_active_scorer(db: Session, scorer: dict | None) -> None:
     else:
         config["scorer"] = scorer
     event.config_json = dump_config(config)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def load_wasm_bytes(scorer: dict) -> bytes | None:

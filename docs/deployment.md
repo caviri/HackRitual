@@ -25,6 +25,7 @@ HF Spaces provides a free Docker runtime with optional persistent storage.
    ```
    APP_BASE_URL        = https://<your-space>.hf.space
    JWT_SECRET          = <generate: python3 -c "import secrets; print(secrets.token_hex(32))">
+   ACCESS_KEY_SECRET   = <independent random secret, at least 32 characters>
    ADMIN_SEED_EMAILS   = you@example.com
    ADMIN_PASSWORD      = <the primary admin's login password>
    EVENT_ID            = my-hackathon-2026
@@ -57,9 +58,9 @@ HF Spaces provides a free Docker runtime with optional persistent storage.
    ```
 
 6. **Admin login**
-   - Visit `https://<your-space>.hf.space`
-   - Enter your `ADMIN_SEED_EMAILS` address
-   - Receive login code in email → enter it → admin session active
+   - Visit `https://<your-space>.hf.space/signin/` and use `ADMIN_PASSWORD`.
+   - The first seed account is restored from that value on every startup.
+   - Keep a separate copy of `ACCESS_KEY_SECRET` and test [recovery](backup.md).
 
 ---
 
@@ -99,30 +100,17 @@ cp .env.example .env
 docker compose -f tools/image/docker/docker-compose.yml up --build
 ```
 
-The compose file mounts `src/backend` for hot-reload.
-Run `cd src/frontend && pnpm dev` separately for frontend hot-reload on port 3000.
+Compose mounts `src/backend`. Restart the app after backend changes.
+The [development setup](development.md) also supports a frontend server with hot reload.
 
 ---
 
-## Option D — Run without Docker (devcontainer)
+## Option D — Run without Docker
 
-Useful for development and running tests:
-
-```bash
-# Install backend deps
-pip install -r src/backend/requirements-dev.txt
-
-# Copy and fill in .env
-cp .env.example .env
-
-# Run migrations (creates DB at DB_PATH)
-cd src/backend && alembic upgrade head
-
-# Start server (from backend/, where the app's absolute `app.*` imports resolve)
-uvicorn app.main:app --reload --port 7860
-# — or, the friendlier wrapper —
-uv run hackritual serve --reload
-```
+Follow [local development](development.md) for a native setup with the locked
+dependencies, the root environment file and a fresh migration. For an existing
+event, read the [migration notes](configuration.md) and take a private backup
+before starting the new version.
 
 ---
 
@@ -193,6 +181,7 @@ See `.env.example` for the full annotated list.
 | `APP_BASE_URL` | Yes | — | Public URL; CORS + secure-cookie detection |
 | `JWT_SECRET` | Yes | — | Must be stable; rotate = all sessions invalidated |
 | `ADMIN_SEED_EMAILS` | Yes | — | Comma-separated admin emails; first = primary admin |
+| `ACCESS_KEY_SECRET` | Recommended | generated beside the database | Preserve separately for sign-in after a restore |
 | `ADMIN_PASSWORD` | Yes | — | Primary admin's login password (re-synced each boot) |
 | `EVENT_ID` | Yes | — | Unique slug (used in export filenames) |
 | `EVENT_TITLE` | Yes | — | Human-readable name |

@@ -6,9 +6,9 @@ agent guide; `CLAUDE.md` points here. Read it before making changes.
 ## What this is
 
 HackRitual is a **portable, single-container** event platform for hackathons and
-time-bounded collaborative invention. One Docker image, one process, one SQLite
-file. The whole state of an event lives in that file; tear down the container and
-the ritual is gone.
+time-bounded collaborative invention. SQLite stores event records. Recovery
+also requires the file trees, scoring modules and the separate sign-in secret.
+See `docs/backup.md` before replacing a deployment.
 
 **Single container, single process, single SQLite file.** A FastAPI backend serves
 both the REST API and a Next.js static export. No Node.js runtime, no external DB,
@@ -18,24 +18,23 @@ runtime), port 7860.
 ## Repository layout
 
 ```
-backend/      FastAPI app, the source of truth for all behavior
+src/backend/  FastAPI app, the source of truth for all behavior
   app/        application package (see "Backend key files")
-  alembic/    migrations  (alembic.ini lives at backend/alembic.ini)
+  alembic/    migrations  (alembic.ini lives at src/backend/alembic.ini)
   tests/      pytest suite
   pyproject.toml, uv.lock
-frontend/     Next.js 14 (static export), pnpm, Tailwind, Playwright
+src/frontend/ Next.js 14 (static export), pnpm, Tailwind, Playwright
   src/app/    route segments (admin, participants, teams, submissions, …)
   src/components, src/lib, src/styles
 docs/         architecture, data-model, event-lifecycle, api, deployment, writing-style
-docker/       Dockerfile and container assets
-specs/        per-step specifications
-PROGRESS.md   implementation status tracker (single source of truth for status)
-RISKS.md      risk register
+tools/image/docker/    Dockerfile, entrypoint and Compose services
+tools/tests/           isolated browser test runner
+TODO.md                readiness checklist and follow-up work
 ```
 
 ## Commands
 
-Run from the repo root via `make`, or from `backend/` with `uv run`.
+Run from the repo root via `make`, or from `src/backend/` with `uv run`.
 
 ```bash
 # Setup
@@ -47,9 +46,9 @@ make migrate              # Alembic migrations (upgrade head)
 
 # Testing
 make test                 # full backend suite
-cd backend && uv run pytest -v                    # all tests, verbose
-cd backend && uv run pytest tests/test_auth.py -v # one file
-cd backend && uv run pytest -k "test_name" -v     # one test by name
+cd src/backend && uv run --locked --extra dev python -m pytest -v                    # all tests, verbose
+cd src/backend && uv run --locked --extra dev python -m pytest tests/test_auth.py -v # one file
+cd src/backend && uv run --locked --extra dev python -m pytest -k "test_name" -v     # one test by name
 
 # Code quality
 make lint                 # ruff check
@@ -63,8 +62,8 @@ make info                 # current config, secrets masked
 The `hackritual` CLI (Typer) is available after `uv sync`:
 
 ```bash
-cd backend && uv run hackritual serve --reload
-cd backend && uv run hackritual migrate      # also: health, info
+cd src/backend && uv run --locked --env-file ../../.env hackritual serve --reload
+cd src/backend && uv run --locked --env-file ../../.env hackritual migrate      # also: health, info
 ```
 
 ### Tests & simulation in Docker
@@ -73,12 +72,12 @@ The compose file carries two profiled helper services so the suite and the
 end-to-end simulator both run in a container (no local Python needed):
 
 ```bash
-docker compose run --rm test    # full backend suite (uv image, repo mounted)
-docker compose run --rm test python -m pytest tests/test_event.py -v
-docker compose run --rm sim     # the Rite of Many Hands — full lifecycle sim
+docker compose -f tools/image/docker/docker-compose.yml run --rm --build test    # full backend suite
+docker compose -f tools/image/docker/docker-compose.yml run --rm --build test python -m pytest tests/test_event.py -v
+docker compose -f tools/image/docker/docker-compose.yml run --rm --build sim     # the Rite of Many Hands — full lifecycle sim
 ```
 
-The **ritual simulator** (`backend/app/services/ritual_sim.py`, also
+The **ritual simulator** (`src/backend/app/services/ritual_sim.py`, also
 `hackritual simulate`) summons human + machine agents and drives one event
 through every state over the real REST API — registration, team formation, the
 state-machine wards, and the audit chronicle. It's both a living demo and an
@@ -91,27 +90,31 @@ advance the ritual to ARCHIVED. New phases slot in by adding a method and a
 ### Frontend
 
 ```bash
-cd frontend && pnpm install
-pnpm dev                  # next dev on port 3000
-pnpm build                # static export (served by FastAPI in production)
-pnpm lint                 # next lint
-pnpm test:screenshots     # Playwright
+cd src/frontend
+corepack pnpm install --frozen-lockfile
+corepack pnpm dev                    # port 3000, proxy to FastAPI on 7860
+corepack pnpm build                  # production static export
+corepack pnpm exec playwright install chromium
+cd ../..
+make test-browser                    # disposable event and isolated test credentials
+make check-api                       # OpenAPI and Markdown drift
+make api-docs                        # regenerate both from the FastAPI app
 ```
 
 Use **pnpm** (pinned via `packageManager`), not npm or yarn. Node 20+.
 
 ## Backend key files
 
-- `backend/app/main.py` — FastAPI factory (`create_app()`), lifespan (DB seeding), CORS, static mount
-- `backend/app/config.py` — `Settings` (pydantic-settings); module-level singleton `settings`. Fails fast at import if required env vars are missing. Requires `ADMIN_SEED_EMAILS` and `ADMIN_PASSWORD`.
-- `backend/app/database.py` — SQLAlchemy engine with WAL/FK/busy_timeout pragmas, `SessionLocal`, `get_db()` dependency
-- `backend/app/cli.py` — Typer CLI (`serve`, `migrate`, `health`, `info`)
-- `backend/app/models/` — SQLAlchemy ORM models (all imported in `models/__init__.py` so Alembic sees them)
-- `backend/app/routers/` — one module per domain (`health`, `auth`, `users`, `applications`, `participants`, …)
-- `backend/app/services/` — business logic with no HTTP concerns (`auth.py`, `passwords.py`, `applications.py`, `participants.py`, `audit.py`)
-- `backend/app/schemas/` — Pydantic request/response models
-- `backend/app/middleware/auth.py` — `get_current_user`, `require_admin`, `require_role` dependencies
-- `backend/tests/conftest.py` — session-scoped fixtures that inject a temp SQLite DB and minimal env vars; no real `.env` needed for tests
+- `src/backend/app/main.py` — FastAPI factory (`create_app()`), lifespan (DB seeding), CORS, static mount
+- `src/backend/app/config.py` — `Settings` (pydantic-settings); module-level singleton `settings`. Fails fast at import if required env vars are missing. Requires `ADMIN_SEED_EMAILS` and `ADMIN_PASSWORD`.
+- `src/backend/app/database.py` — SQLAlchemy engine with WAL/FK/busy_timeout pragmas, `SessionLocal`, `get_db()` dependency
+- `src/backend/app/cli.py` — Typer CLI (`serve`, `migrate`, `health`, `info`)
+- `src/backend/app/models/` — SQLAlchemy ORM models (all imported in `models/__init__.py` so Alembic sees them)
+- `src/backend/app/routers/` — one module per domain (`health`, `auth`, `users`, `applications`, `participants`, …)
+- `src/backend/app/services/` — business logic with no HTTP concerns (`auth.py`, `passwords.py`, `applications.py`, `participants.py`, `audit.py`)
+- `src/backend/app/schemas/` — Pydantic request/response models
+- `src/backend/app/middleware/auth.py` — `get_current_user`, `require_admin`, `require_role` dependencies
+- `src/backend/tests/conftest.py` — session-scoped fixtures that inject a temp SQLite DB and minimal env vars; no real `.env` needed for tests
 
 Keep HTTP concerns in routers, business logic in services. Add new ORM models to
 `models/__init__.py` or Alembic will not see them.
@@ -126,24 +129,27 @@ See `docs/event-lifecycle.md` for the full state machine.
 
 ### Auth flow
 
-Admin-distributed access passwords. Each user holds one generated password
-(`word-word-NNNN`, see `services/passwords.py`) stored in plaintext on the
-unique `users.access_password` column — the password alone identifies the user
-at `POST /api/auth/login`. On success a JWT is issued as an HTTP-only cookie
+Each user holds one generated access password (`word-word-NNNN`). Only its
+HMAC-SHA256 verifier is stored in the unique `users.access_key_verifier` column.
+Keep `ACCESS_KEY_SECRET` stable and separate from the database and JWT signing
+key. See `docs/configuration.md` for upgrades and recovery. The password alone
+identifies the user at `POST /api/auth/login`. On success a JWT is issued as an HTTP-only cookie
 (`session`). The middleware also accepts `Authorization: Bearer <token>` for
 API/agent access. Failed logins are throttled in memory: 10 per IP per 15 min
 (load-bearing — it is what makes the password entropy sufficient).
 
-Joining: visitors petition at `POST /api/applications` (or arrive via the admin
-CSV import). Approval in `/admin/applications/` mints the User + password; the
-admin delivers it by hand (copy/mailto buttons). The platform sends no email.
+Visitors petition at `POST /api/applications` or arrive via the admin CSV
+import. Return keys only in approval, import and reissue responses. The keeper
+delivers them by hand through `/admin/applications/`. The platform sends no email.
 The first `ADMIN_SEED_EMAILS` address gets its password re-synced from
 `ADMIN_PASSWORD` on every boot — the lockout recovery path.
 
 ### Storage
 
 - SQLite at `DB_PATH` (default `/data/app.db`), WAL mode
-- File uploads at `UPLOAD_DIR` (default `/data/uploads`)
+- Processed public images at `UPLOAD_DIR` (default `/data/uploads`)
+- Private originals and evidence at `PRIVATE_UPLOAD_DIR`, recovery ZIPs at `BACKUP_DIR`
+- Keep both trees outside the public directory. Preserve the key secret separately.
 - The health endpoint reports `persistent_storage: false` if `/data` is not a
   persistent mount — expected in dev
 
@@ -170,23 +176,16 @@ identifiers, which stay conventional and descriptive. See `docs/writing-style.md
 
 ## Status
 
-See `PROGRESS.md` for the authoritative task breakdown and `specs/` for per-step
-specifications. **MVP-1 and MVP-2 backends are complete** (Steps 01–08, 11–15;
-**258 tests passing**). Steps 09/10 are backend-complete with UI remainders
-(admin console wiring; submission-create form + `AuthGuard`). The Next.js app
-builds as a static export. MVP-3 (16, WASM scoring) and MVP-4 (17, GitHub export)
-are backend-complete; cross-cutting Steps 18–20 are done (**284 tests passing**;
-`docs/openapi.json` snapshot committed). **All 20 spec steps are addressed.** The
-submission-create form (`/submissions/new`) and the admin `AuthGuard` are now wired,
-and the admin state machine uses the real `/api/admin/event/state` endpoint. What
-remains is deferred frontend polish (admin dashboard/scoring/audit views still use
-client-side aggregation rather than the dedicated `/api/admin/*` roll-ups; WASM
-client preview) and a template Rust scorer. Update `PROGRESS.md` and `CHANGELOG.md`
-when you complete a step.
+See `TODO.md` for the readiness checklist. Update it and `CHANGELOG.md` when
+behavior changes. The deployed client uses live server state unless a separate
+preview was built with `NEXT_PUBLIC_STATIC_DEMO=true`. Never turn a network
+failure into a simulated success.
 
-DB schema changes need an Alembic migration (`backend/alembic/versions/`, chained
-on the current head) — tests use `create_all`, but production runs `alembic
-upgrade head`. Verify a new migration applies on a fresh DB before relying on it.
+Chain schema changes on the current Alembic head in
+`src/backend/alembic/versions/`. The schema parity tests compare a fresh
+upgrade with ORM metadata and exercise an upgrade with existing work.
+Keep key and backup migration instructions in `docs/configuration.md` and
+`docs/backup.md`. Verify the static export and the browser journeys after API changes.
 
 The frontend builds in Docker with `MSYS_NO_PATHCONV=1 docker run --rm -v
 "$PWD/src/frontend":/app -w /app node:20-alpine sh -c "corepack enable && corepack

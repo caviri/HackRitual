@@ -6,8 +6,9 @@ Uses pydantic-settings for validation and .env file support in local dev.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +31,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ------------------------------------------------------------------ #
@@ -44,6 +46,11 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------ #
     db_path: str = "/data/app.db"
     upload_dir: str = "/data/uploads"
+    private_upload_dir: str = ""
+    backup_dir: str = ""
+    backup_interval_minutes: int = Field(default=60, ge=0)
+    backup_retention: int = Field(default=6, ge=1)
+    storage_reserve_bytes: int = Field(default=64 * 1024 * 1024, ge=0)
 
     # ------------------------------------------------------------------ #
     # Auth
@@ -51,6 +58,8 @@ class Settings(BaseSettings):
     jwt_secret: str
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24  # 24 h
+    # Session rotation must preserve access keys.
+    access_key_secret: str | None = Field(default=None, repr=False, exclude=True)
 
     # ------------------------------------------------------------------ #
     # Admin seeding
@@ -116,30 +125,33 @@ class Settings(BaseSettings):
             raise ValueError("ADMIN_SEED_EMAILS must contain at least one email address.")
         if not self.admin_password or len(self.admin_password.strip()) < 8:
             raise ValueError("ADMIN_PASSWORD must be set (at least 8 characters).")
+        if self.access_key_secret is not None:
+            secret = self.access_key_secret.strip()
+            if len(secret) < 32 or secret in (self.jwt_secret, self.admin_password):
+                raise ValueError(
+                    "ACCESS_KEY_SECRET must be a distinct secret of at least 32 characters."
+                )
+            self.access_key_secret = secret
         return self
 
     @model_validator(mode="after")
-    def forbid_db_inside_upload_dir(self) -> Settings:
-        """
-        Refuse to start if the database file lives inside the upload directory.
-
-        ``UPLOAD_DIR`` is served publicly at ``/uploads``; a ``DB_PATH`` inside
-        it would make the SQLite file (which holds plaintext access passwords)
-        downloadable by anyone.
-
-        Raises:
-            ValueError: If ``DB_PATH`` resolves to a path under ``UPLOAD_DIR``.
-        """
-        import os
-
-        db = os.path.normpath(os.path.abspath(self.db_path))
-        uploads = os.path.normpath(os.path.abspath(self.upload_dir))
-        if db == uploads or db.startswith(uploads + os.sep):
-            raise ValueError(
-                "DB_PATH must not be inside UPLOAD_DIR — the upload directory is "
-                "served publicly at /uploads, which would expose the database "
-                "(and the access passwords it holds) for download."
-            )
+    def separate_storage_roots(self) -> Settings:
+        """Resolve symlinks before checking that each tree has its own scope."""
+        db = Path(self.db_path).resolve()
+        self.private_upload_dir = self.private_upload_dir or str(db.parent / "private")
+        self.backup_dir = self.backup_dir or str(db.parent / "backups")
+        roots = {
+            "UPLOAD_DIR": Path(self.upload_dir).resolve(),
+            "PRIVATE_UPLOAD_DIR": Path(self.private_upload_dir).resolve(),
+            "BACKUP_DIR": Path(self.backup_dir).resolve(),
+            "scoring": (db.parent / "scoring").resolve(),
+        }
+        for name, root in roots.items():
+            if db.is_relative_to(root):
+                raise ValueError(f"DB_PATH must not be inside {name}")
+            for other_name, other in roots.items():
+                if other_name != name and root.is_relative_to(other):
+                    raise ValueError(f"{name} must be separate from {other_name}")
         return self
 
     @field_validator("log_level")

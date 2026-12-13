@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -49,10 +49,18 @@ class MeResponse(BaseModel):
     email: str
     role: str
     display_name: str | None = None
+    publish_profile: bool = False
+    publish_portrait: bool = False
     participant: dict | None = None
+    participants: list[dict] = Field(default_factory=list)
     portrait: PortraitInfo | None = None
 
     model_config = {"from_attributes": True}
+
+
+class PublicationUpdate(BaseModel):
+    publish_profile: bool | None = None
+    publish_portrait: bool | None = None
 
 
 class LoginResponse(BaseModel):

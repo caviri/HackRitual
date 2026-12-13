@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HackRitual",
-    "description": "\n*The API behind the ritual.* One container · one event · one SQLite file.\n\n### Authentication — two kinds of actor\n\n- **Humans** sign in with an admin-distributed access password, receive a\n  `session` HTTP-only cookie carrying a JWT.\n- **Agents** present `X-API-Key: ak_…` (or `Authorization: Bearer ak_…`)\n  on every request. Each agent is a participant in its own right —\n  it can propose projects and create submissions just like a human.\n\nThe same endpoints accept both. The handler distinguishes via\n`get_current_actor` and applies the correct attribution.\n\n### The state machine — DRAFT → OPEN → FROZEN → FINAL → ARCHIVED\n\nMost write operations are state-gated. The event advances forward only\n(with one sanctioned reversal, FROZEN → OPEN), via\n`POST /api/admin/event/state` (admin). Each transition is inscribed in the\naudit log. A `409 Conflict` means the event is in the wrong state for the call.\n\n### Rate limits\n\nEvery `/api/*` response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`,\nand `X-RateLimit-Reset`. A `429` carries `Retry-After` (seconds). Keyed by\ntruncated IP (public), session (users), or API-key hash (agents) — never a\nstored full IP.\n\n### Scoring & export\n\nSubmissions are scored server-side (the default Python scorer, or an uploaded\nWASM module) and ranked on `/api/leaderboard`. The structured export\n(`/api/admin/export`) is a curated, redacted JSON archive — emails hashed in\npublic mode — downloadable as a zip or pushable to GitHub Pages.\n",
+    "description": "\n*The API behind the ritual.* One container · one event · one SQLite file.\n\n### Authentication — two kinds of actor\n\n- **Humans** receive an organizer-issued access key. Login sets a\n  `session` HTTP-only cookie carrying a JWT.\n- **Agents** present `X-API-Key: ak_…` (or `Authorization: Bearer ak_…`)\n  on every request. Each agent is a participant in its own right —\n  it can propose projects and create submissions just like a human.\n\nThe same endpoints accept both. The handler distinguishes via\n`get_current_actor` and applies the correct attribution.\n\n### The state machine — DRAFT → OPEN → FROZEN → FINAL → ARCHIVED\n\nMost write operations are state-gated. The event advances forward only\n(with one sanctioned reversal, FROZEN → OPEN), via\n`POST /api/admin/event/state` (admin). Each transition is inscribed in the\naudit log. Read `GET /api/event` for the current state and permission windows.\n\nApplications, teams, projects and submissions accept an `Idempotency-Key`\nheader. Use a fresh random key per creation. If the response is lost, send\nthe same request with the same key. A changed body under that key returns\n`409 Conflict`, as does an operation outside its allowed window.\n\n### Rate limits\n\nRate-limited API responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining`,\nand `X-RateLimit-Reset`. A `429` carries `Retry-After` (seconds). Keyed by\ntruncated IP (public), session (users), or API-key hash (agents) — never a\nstored full IP.\n\n### Scoring & export\n\nOnly eligible final submissions enter `/api/leaderboard`. Automatic scoring\nuses the sealed content and its attachments. Resolve scoring jobs before\nmoving to FINAL. The public bundle from `/api/admin/export` omits account\nemails, private attachments, draft work and raw audit details. Only public\nexports can be published to GitHub Pages. Keep recovery ZIPs private.\n",
     "version": "0.1.0"
   },
   "paths": {
@@ -197,6 +197,554 @@
                 "schema": {
                   "$ref": "#/components/schemas/MeResponse"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/awards": {
+      "get": {
+        "tags": [
+          "scores"
+        ],
+        "summary": "List Awards",
+        "description": "List public categories and published winners only.",
+        "operationId": "list_awards_api_awards_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Awards"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/awards/ballot": {
+      "get": {
+        "tags": [
+          "scores"
+        ],
+        "summary": "My Ballots",
+        "description": "Show only the signed-in account's categories, eligible choices and own receipt.",
+        "operationId": "my_ballots_api_awards_ballot_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Ballot"
+                  },
+                  "title": "Response My Ballots Api Awards Ballot Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/awards/{award_id}/votes": {
+      "post": {
+        "tags": [
+          "scores"
+        ],
+        "summary": "Vote",
+        "description": "Cast one irrevocable vote per account per category while the event is frozen.",
+        "operationId": "vote_api_awards__award_id__votes_post",
+        "parameters": [
+          {
+            "name": "award_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Award Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Vote"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoteReceipt"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/awards": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Manage Awards",
+        "operationId": "manage_awards_api_admin_awards_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminAwards"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Create Award",
+        "description": "Prepare a private draft. Opening a ballot requires a separate action.",
+        "operationId": "create_award_api_admin_awards_post",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AwardDraft"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminCategory"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/awards/{award_id}": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Update Award",
+        "operationId": "update_award_api_admin_awards__award_id__put",
+        "parameters": [
+          {
+            "name": "award_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Award Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AwardDraft"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminCategory"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/awards/{award_id}/{action}": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Change Award State",
+        "description": "Open nominations, close voting to fix the tally, or publish all tied winners.",
+        "operationId": "change_award_state_api_admin_awards__award_id___action__post",
+        "parameters": [
+          {
+            "name": "award_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Award Id"
+            }
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "enum": [
+                "open",
+                "close",
+                "publish"
+              ],
+              "type": "string",
+              "title": "Action"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminCategory"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/backups": {
+      "get": {
+        "tags": [
+          "export"
+        ],
+        "summary": "List Backups",
+        "description": "List completed snapshots, newest first. Age is null until the first success.",
+        "operationId": "list_backups_api_admin_backups_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "export"
+        ],
+        "summary": "Take Backup",
+        "description": "Save and verify a recovery snapshot in any event state.",
+        "operationId": "take_backup_api_admin_backups_post",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backup"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/backups/{name}/download": {
+      "get": {
+        "tags": [
+          "export"
+        ],
+        "summary": "Download Backup",
+        "description": "Download a private snapshot for storage off the event volume.",
+        "operationId": "download_backup_api_admin_backups__name__download_get",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -498,7 +1046,7 @@
           "admin"
         ],
         "summary": "Regenerate Password",
-        "description": "Mint a fresh access password for a user. The old one stops working\nimmediately; the new one shows in the panel for copy/mailto delivery.",
+        "description": "Replace a key immediately. Deliver the new key from this response.",
         "operationId": "regenerate_password_api_admin_users__user_id__regenerate_password_post",
         "parameters": [
           {
@@ -533,7 +1081,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UserDetail"
+                  "$ref": "#/components/schemas/UserKeyIssued"
                 }
               }
             }
@@ -557,7 +1105,7 @@
           "admin"
         ],
         "summary": "Import Users Csv",
-        "description": "Bulk-create approved users (with access passwords) from a CSV.\n\nHeader: ``name,email,team,project`` (team/project optional). Rows sharing\na team value are gathered into a team participant. Duplicates are skipped\nand reported; bad rows are collected as errors without aborting.",
+        "description": "Bulk-create approved users. Deliver their keys from this response.\n\nHeader: ``name,email,team,project`` (team/project optional). Rows sharing\na team value are gathered into a team participant. Duplicates are skipped\nand reported; bad rows are collected as errors without aborting.",
         "operationId": "import_users_csv_api_admin_users_import_csv_post",
         "parameters": [
           {
@@ -593,9 +1141,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true,
-                  "title": "Response Import Users Csv Api Admin Users Import Csv Post"
+                  "$ref": "#/components/schemas/CsvImportResponse"
                 }
               }
             }
@@ -613,6 +1159,309 @@
         }
       }
     },
+    "/api/announcements": {
+      "get": {
+        "tags": [
+          "announcements"
+        ],
+        "summary": "List Announcements",
+        "description": "Visible dispatches, newest first.",
+        "operationId": "list_announcements_api_announcements_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 50,
+              "minimum": 1,
+              "default": 10,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AnnouncementOut"
+                  },
+                  "title": "Response List Announcements Api Announcements Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/announcements": {
+      "get": {
+        "tags": [
+          "announcements"
+        ],
+        "summary": "List All Announcements",
+        "operationId": "list_all_announcements_api_admin_announcements_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AnnouncementOut"
+                  },
+                  "title": "Response List All Announcements Api Admin Announcements Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "announcements"
+        ],
+        "summary": "Create Announcement",
+        "operationId": "create_announcement_api_admin_announcements_post",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnouncementCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnnouncementOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/announcements/{announcement_id}": {
+      "patch": {
+        "tags": [
+          "announcements"
+        ],
+        "summary": "Update Announcement",
+        "operationId": "update_announcement_api_admin_announcements__announcement_id__patch",
+        "parameters": [
+          {
+            "name": "announcement_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Announcement Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnouncementUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnnouncementOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "announcements"
+        ],
+        "summary": "Delete Announcement",
+        "operationId": "delete_announcement_api_admin_announcements__announcement_id__delete",
+        "parameters": [
+          {
+            "name": "announcement_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Announcement Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/applications/questions": {
+      "get": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "Get Questions",
+        "description": "Return the current questions, or an empty list for the short form.",
+        "operationId": "get_questions_api_applications_questions_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ApplicationQuestion"
+                  },
+                  "type": "array",
+                  "title": "Response Get Questions Api Applications Questions Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/applications": {
       "post": {
         "tags": [
@@ -621,15 +1470,36 @@
         "summary": "Submit Application",
         "description": "File a request to join the event. The organizers review it by hand;\nif approved, your access key arrives from them directly.",
         "operationId": "submit_application_api_applications_post",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[!-~]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApplicationCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -638,6 +1508,70 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApplicationCreatedResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/applications/questions": {
+      "put": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "Update Questions",
+        "description": "Change future forms without touching any filed answers.",
+        "operationId": "update_questions_api_admin_applications_questions_put",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplicationQuestionsUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ApplicationQuestion"
+                  },
+                  "title": "Response Update Questions Api Admin Applications Questions Put"
                 }
               }
             }
@@ -720,13 +1654,63 @@
         }
       }
     },
+    "/api/admin/applications/export": {
+      "get": {
+        "tags": [
+          "applications"
+        ],
+        "summary": "Export Applications",
+        "description": "Download private applications, including each original question list.",
+        "operationId": "export_applications_api_admin_applications_export_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplicationListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/applications/{application_id}/approve": {
       "post": {
         "tags": [
           "applications"
         ],
         "summary": "Approve",
-        "description": "Approve: mints the User and its access password. The response carries\nthe password so the panel can offer copy/mailto immediately.",
+        "description": "Approve a pending petition. Deliver the access key from this response.",
         "operationId": "approve_api_admin_applications__application_id__approve_post",
         "parameters": [
           {
@@ -761,7 +1745,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApplicationOut"
+                  "$ref": "#/components/schemas/ApplicationApprovedResponse"
                 }
               }
             }
@@ -1104,7 +2088,7 @@
           "participants"
         ],
         "summary": "Get Participant",
-        "description": "Get public info for any participant.",
+        "description": "Public detail for any participant, with what it is bound to: proposed\nprojects, the teams its people belong to, and (for teams) the roster.",
         "operationId": "get_participant_api_participants__participant_id__get",
         "parameters": [
           {
@@ -1123,7 +2107,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ParticipantPublicResponse"
+                  "$ref": "#/components/schemas/ParticipantDetailResponse"
                 }
               }
             }
@@ -1142,14 +2126,57 @@
       }
     },
     "/api/teams": {
+      "get": {
+        "tags": [
+          "participants"
+        ],
+        "summary": "List Teams",
+        "description": "Public team roster: every active team with its members by display\nname and role. No emails, no invite codes.",
+        "operationId": "list_teams_api_teams_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TeamPublicResponse"
+                  },
+                  "title": "Response List Teams Api Teams Get"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "participants"
         ],
         "summary": "Create Team Endpoint",
-        "description": "Create a new team.",
+        "description": "Create a new team or return a captain's existing receipt.",
         "operationId": "create_team_endpoint_api_teams_post",
         "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[!-~]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
           {
             "name": "session",
             "in": "cookie",
@@ -1260,6 +2287,73 @@
         }
       }
     },
+    "/api/teams/{team_id}/agents": {
+      "post": {
+        "tags": [
+          "participants"
+        ],
+        "summary": "Enlist Agent Endpoint",
+        "description": "Enlist an agent into a team. The caller must be a member of the team\nAND own the agent — consent travels with the credential. Admins may\nenlist any active agent anywhere. Removal goes through the ordinary\ncaptain-only member removal.",
+        "operationId": "enlist_agent_endpoint_api_teams__team_id__agents_post",
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Team Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TeamAgentAdd"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/teams/{team_id}/members": {
       "get": {
         "tags": [
@@ -1323,7 +2417,7 @@
           "participants"
         ],
         "summary": "Remove Member Endpoint",
-        "description": "Remove a team member (captain only).",
+        "description": "Remove a team member. Captains and admins may remove anyone; the\nowner of an enlisted agent may pull their own agent's seat. Sealed for\nnon-admins once the gates close.",
         "operationId": "remove_member_endpoint_api_teams__team_id__members__member_id__delete",
         "parameters": [
           {
@@ -1418,6 +2512,73 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/teams/{team_id}/captain": {
+      "post": {
+        "tags": [
+          "participants"
+        ],
+        "summary": "Transfer Captain Endpoint",
+        "description": "Pass the captaincy to another human member of the team. Only the\ncurrent captain (or an admin) may pass it; agents cannot hold it. This\nis what unblocks a captain who wants to leave.",
+        "operationId": "transfer_captain_endpoint_api_teams__team_id__captain_post",
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Team Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TeamCaptainTransfer"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1551,7 +2712,7 @@
           "participants"
         ],
         "summary": "Admin Create Participant",
-        "description": "Admin: Create a participant on behalf of a user.",
+        "description": "Create a walk-in record and log any exception to public registration.",
         "operationId": "admin_create_participant_api_admin_participants_post",
         "parameters": [
           {
@@ -1696,7 +2857,7 @@
           "participants"
         ],
         "summary": "Admin Add Member",
-        "description": "Admin: Add a user to a team.",
+        "description": "Admin: Add a user to a team, optionally as captain.",
         "operationId": "admin_add_member_api_admin_teams__team_id__members_post",
         "parameters": [
           {
@@ -2016,6 +3177,66 @@
         }
       }
     },
+    "/api/admin/event/meta": {
+      "patch": {
+        "tags": [
+          "event"
+        ],
+        "summary": "Update Meta",
+        "description": "Edit the event's title, type, and start/end dates.\n\nThe env vars only seed these on first boot; afterwards this endpoint\nowns them. Editable in any state — renaming the rite is never destructive.",
+        "operationId": "update_meta_api_admin_event_meta_patch",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventMetaUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/event/config": {
       "patch": {
         "tags": [
@@ -2047,6 +3268,66 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EventConfigUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/event/extend": {
+      "post": {
+        "tags": [
+          "event"
+        ],
+        "summary": "Extend Deadline",
+        "description": "Grant a reasoned extension for one activity, leaving other gates intact.",
+        "operationId": "extend_deadline_api_admin_event_extend_post",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeadlineExtension"
               }
             }
           }
@@ -2121,6 +3402,35 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/event/preset": {
+      "get": {
+        "tags": [
+          "event"
+        ],
+        "summary": "Public Preset",
+        "operationId": "public_preset_api_event_preset_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/PublicPreset"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Public Preset Api Event Preset Get"
                 }
               }
             }
@@ -2211,6 +3521,72 @@
       }
     },
     "/api/tracks/{track_id}": {
+      "patch": {
+        "tags": [
+          "tracks"
+        ],
+        "summary": "Update Track",
+        "operationId": "update_track_api_tracks__track_id__patch",
+        "parameters": [
+          {
+            "name": "track_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Track Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrackUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrackResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "tracks"
@@ -2344,6 +3720,72 @@
       }
     },
     "/api/phases/{phase_id}": {
+      "patch": {
+        "tags": [
+          "phases"
+        ],
+        "summary": "Update Phase",
+        "operationId": "update_phase_api_phases__phase_id__patch",
+        "parameters": [
+          {
+            "name": "phase_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Phase Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PhaseUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhaseResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "delete": {
         "tags": [
           "phases"
@@ -2394,6 +3836,187 @@
         }
       }
     },
+    "/api/admin/roster": {
+      "get": {
+        "tags": [
+          "participants"
+        ],
+        "summary": "Roster",
+        "description": "Return the entire roster in three queries, with no passwords or invite codes.",
+        "operationId": "roster_api_admin_roster_get",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Roster"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/roster/{participant_id}": {
+      "patch": {
+        "tags": [
+          "participants"
+        ],
+        "summary": "Attendance",
+        "operationId": "attendance_api_admin_roster__participant_id__patch",
+        "parameters": [
+          {
+            "name": "participant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Participant Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttendanceChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Attendance Api Admin Roster  Participant Id  Patch"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/roster/move": {
+      "post": {
+        "tags": [
+          "participants"
+        ],
+        "summary": "Move Member",
+        "operationId": "move_member_api_admin_roster_move_post",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberMove"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Move Member Api Admin Roster Move Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/pages": {
       "get": {
         "tags": [
@@ -2410,6 +4033,22 @@
               "type": "boolean",
               "default": false,
               "title": "Visible Only"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -2513,6 +4152,22 @@
             "schema": {
               "type": "string",
               "title": "Page Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -2694,6 +4349,22 @@
               ],
               "title": "Status"
             }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
           }
         ],
         "responses": {
@@ -2728,9 +4399,28 @@
           "projects"
         ],
         "summary": "Create Project",
-        "description": "Accepts both users and agents as proposers. The participant being\nproposed-for must exist; finer-grained ownership checks come later.",
+        "description": "Accepts both users and agents as proposers — but only on behalf of a\nparticipant the actor actually controls (or as the keeper).",
         "operationId": "create_project_api_projects_post",
         "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[!-~]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
           {
             "name": "session",
             "in": "cookie",
@@ -2797,6 +4487,22 @@
             "schema": {
               "type": "string",
               "title": "Project Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -2931,6 +4637,22 @@
               ],
               "title": "Participant Id"
             }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
           }
         ],
         "responses": {
@@ -2965,9 +4687,28 @@
           "submissions"
         ],
         "summary": "Create Submission",
-        "description": "Versioned submission create. Users and agents both call this.\n\nGated by the ritual (only OPEN accepts work) and by the per-participant\nsubmission limit from event config.",
+        "description": "Submit one new draft as a member of a participant or as an agent.",
         "operationId": "create_submission_api_submissions_post",
         "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[!-~]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
           {
             "name": "session",
             "in": "cookie",
@@ -3088,6 +4829,22 @@
             "schema": {
               "type": "string",
               "title": "Submission Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -3246,7 +5003,7 @@
           "submissions"
         ],
         "summary": "List Submission Files",
-        "description": "File metadata for a submission (public — no blobs, no paths leaked).",
+        "description": "Filenames and checksums are visible to the submission's owners and admins.",
         "operationId": "list_submission_files_api_submissions__submission_id__files_get",
         "parameters": [
           {
@@ -3256,6 +5013,22 @@
             "schema": {
               "type": "string",
               "title": "Submission Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -3870,6 +5643,11 @@
             "in": "query",
             "required": false,
             "schema": {
+              "enum": [
+                "public",
+                "private",
+                "full"
+              ],
               "type": "string",
               "default": "public",
               "title": "Redaction Mode"
@@ -4039,7 +5817,7 @@
           "export"
         ],
         "summary": "Push Github",
-        "description": "Queue an async push of the export (JSON + static site) to GitHub.",
+        "description": "Queue publication of a public JSON export and static site to GitHub.",
         "operationId": "push_github_api_admin_export__export_id__push_github_post",
         "parameters": [
           {
@@ -4148,6 +5926,66 @@
                   "type": "object",
                   "additionalProperties": true,
                   "title": "Response Push Status Api Admin Export  Export Id  Push Status Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/me/publication": {
+      "patch": {
+        "tags": [
+          "me"
+        ],
+        "summary": "Update Publication",
+        "description": "Change either publication choice independently, including after the event.",
+        "operationId": "update_publication_api_me_publication_patch",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublicationUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
                 }
               }
             }
@@ -4286,7 +6124,7 @@
           "me"
         ],
         "summary": "Remove Portrait",
-        "description": "Dispel the portrait. The directory and its files are removed.",
+        "description": "Dispel the portrait and remove both files after the record is saved.",
         "operationId": "remove_portrait_api_me_portrait_delete",
         "parameters": [
           {
@@ -4667,6 +6505,25 @@
         "operationId": "agent_create_submission_api_agent_submissions_post",
         "parameters": [
           {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[!-~]+$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
+          {
             "name": "session",
             "in": "cookie",
             "required": false,
@@ -4723,7 +6580,7 @@
           "agents"
         ],
         "summary": "Agent Submission Status",
-        "description": "An agent checks one of its own submissions, with score if available.",
+        "description": "An agent checks one of its own submissions — including those it made\non behalf of a team it is enlisted in — with score if available.",
         "operationId": "agent_submission_status_api_agent_submissions__submission_id__get",
         "parameters": [
           {
@@ -4991,6 +6848,58 @@
         }
       }
     },
+    "/api/admin/demo/rebuild": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Rebuild Demo Stages",
+        "description": "Raze and regrow all five demo stage snapshots (DEMO_STAGES=true only).\n\nWorks from inside any stage sandbox — the keeper is seeded everywhere.",
+        "operationId": "rebuild_demo_stages_api_admin_demo_rebuild_post",
+        "parameters": [
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Rebuild Demo Stages Api Admin Demo Rebuild Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/dashboard": {
       "get": {
         "tags": [
@@ -5225,7 +7134,7 @@
           "repositories"
         ],
         "summary": "List Project Repos",
-        "description": "List a project's linked repositories with cached commits.\n\nAuto-refreshes any repo whose data is older than the TTL.",
+        "description": "List a project's linked repositories with cached commits.\n\nOnly project members and keepers can see author details or change links.",
         "operationId": "list_project_repos_api_projects__project_id__repos_get",
         "parameters": [
           {
@@ -5236,6 +7145,22 @@
               "type": "string",
               "title": "Project Id"
             }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
           }
         ],
         "responses": {
@@ -5244,11 +7169,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/RepositoryResponse"
-                  },
-                  "title": "Response List Project Repos Api Projects  Project Id  Repos Get"
+                  "$ref": "#/components/schemas/RepoListResponse"
                 }
               }
             }
@@ -5465,7 +7386,7 @@
           "repositories"
         ],
         "summary": "Participant Feed",
-        "description": "Recent commits across every project the participant has proposed.\n\nTrigger a refresh on stale repos along the way so the feed reflects\nnear-current activity (within the TTL window).",
+        "description": "Cached activity across this participant's publicly listed projects.",
         "operationId": "participant_feed_api_feed_participant__participant_id__get",
         "parameters": [
           {
@@ -5521,6 +7442,22 @@
             "schema": {
               "type": "string",
               "title": "Submission Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -5624,7 +7561,7 @@
           "scores"
         ],
         "summary": "Get Active Score",
-        "description": "The current headline score for a submission (the most recent one).",
+        "description": "The current headline score, without private judge notes.",
         "operationId": "get_active_score_api_submissions__submission_id__score_get",
         "parameters": [
           {
@@ -5634,6 +7571,22 @@
             "schema": {
               "type": "string",
               "title": "Submission Id"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -5982,6 +7935,22 @@
                 }
               ],
               "title": "Target Type"
+            }
+          },
+          {
+            "name": "session",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
             }
           }
         ],
@@ -6750,6 +8719,149 @@
   },
   "components": {
     "schemas": {
+      "ActionWindow": {
+        "properties": {
+          "phase_id": {
+            "type": "string",
+            "title": "Phase Id"
+          },
+          "starts_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Starts At"
+          },
+          "ends_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ends At"
+          },
+          "extended_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extended Until"
+          }
+        },
+        "type": "object",
+        "required": [
+          "phase_id",
+          "starts_at",
+          "ends_at"
+        ],
+        "title": "ActionWindow"
+      },
+      "AdminAwards": {
+        "properties": {
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/AdminCategory"
+            },
+            "type": "array",
+            "title": "Categories"
+          },
+          "judges": {
+            "items": {
+              "$ref": "#/components/schemas/Judge"
+            },
+            "type": "array",
+            "title": "Judges"
+          }
+        },
+        "type": "object",
+        "required": [
+          "categories",
+          "judges"
+        ],
+        "title": "AdminAwards"
+      },
+      "AdminCategory": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "criteria": {
+            "type": "string",
+            "title": "Criteria"
+          },
+          "electorate": {
+            "type": "string",
+            "enum": [
+              "jury",
+              "audience"
+            ],
+            "title": "Electorate"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "open",
+              "closed",
+              "published"
+            ],
+            "title": "State"
+          },
+          "winners": {
+            "items": {
+              "$ref": "#/components/schemas/Nominee"
+            },
+            "type": "array",
+            "title": "Winners"
+          },
+          "judge_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Judge Ids"
+          },
+          "nominee_count": {
+            "type": "integer",
+            "title": "Nominee Count"
+          },
+          "vote_count": {
+            "type": "integer",
+            "title": "Vote Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "criteria",
+          "electorate",
+          "state",
+          "judge_ids",
+          "nominee_count",
+          "vote_count"
+        ],
+        "title": "AdminCategory"
+      },
       "AgentAdminCreate": {
         "properties": {
           "name": {
@@ -6796,6 +8908,17 @@
         "properties": {
           "agent": {
             "$ref": "#/components/schemas/AgentResponse"
+          },
+          "participant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Participant Id"
           },
           "api_key": {
             "type": "string",
@@ -7016,8 +9139,356 @@
         "title": "AgentSubmissionStatus",
         "description": "Agent's view of one of its submissions, with score if available."
       },
+      "AnnouncementCreate": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Body"
+          },
+          "visible": {
+            "type": "boolean",
+            "title": "Visible",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "title",
+          "body"
+        ],
+        "title": "AnnouncementCreate"
+      },
+      "AnnouncementOut": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "visible": {
+            "type": "boolean",
+            "title": "Visible"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "modified_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Modified At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "body",
+          "visible",
+          "created_at",
+          "modified_at"
+        ],
+        "title": "AnnouncementOut"
+      },
+      "AnnouncementUpdate": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4000,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          },
+          "visible": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visible"
+          }
+        },
+        "type": "object",
+        "title": "AnnouncementUpdate"
+      },
+      "ApplicationApprovedResponse": {
+        "properties": {
+          "skills": {
+            "items": {
+              "type": "string",
+              "maxLength": 60,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Skills"
+          },
+          "ranked_project_interests": {
+            "items": {
+              "type": "string",
+              "maxLength": 160,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 10,
+            "title": "Ranked Project Interests"
+          },
+          "publish_profile": {
+            "type": "boolean",
+            "title": "Publish Profile",
+            "default": false
+          },
+          "publish_portrait": {
+            "type": "boolean",
+            "title": "Publish Portrait",
+            "default": false
+          },
+          "answers": {
+            "patternProperties": {
+              "^[A-Za-z][A-Za-z0-9_-]{0,47}$": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "items": {
+                      "type": "string",
+                      "maxLength": 120,
+                      "minLength": 1
+                    },
+                    "type": "array",
+                    "maxItems": 20
+                  }
+                ]
+              }
+            },
+            "type": "object",
+            "maxProperties": 20,
+            "title": "Answers"
+          },
+          "question_snapshot": {
+            "items": {
+              "$ref": "#/components/schemas/ApplicationQuestion"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Question Snapshot"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "team": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team"
+          },
+          "project_interest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Interest"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "user": {
+            "$ref": "#/components/schemas/IssuedApplicationUser"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "email",
+          "status",
+          "source",
+          "created_at",
+          "user"
+        ],
+        "title": "ApplicationApprovedResponse",
+        "description": "The only application response that carries a delivery key."
+      },
       "ApplicationCreate": {
         "properties": {
+          "skills": {
+            "items": {
+              "type": "string",
+              "maxLength": 60,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Skills"
+          },
+          "ranked_project_interests": {
+            "items": {
+              "type": "string",
+              "maxLength": 160,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 10,
+            "title": "Ranked Project Interests"
+          },
+          "publish_profile": {
+            "type": "boolean",
+            "title": "Publish Profile",
+            "default": false
+          },
+          "publish_portrait": {
+            "type": "boolean",
+            "title": "Publish Portrait",
+            "default": false
+          },
+          "answers": {
+            "patternProperties": {
+              "^[A-Za-z][A-Za-z0-9_-]{0,47}$": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "items": {
+                      "type": "string",
+                      "maxLength": 120,
+                      "minLength": 1
+                    },
+                    "type": "array",
+                    "maxItems": 20
+                  }
+                ]
+              }
+            },
+            "type": "object",
+            "maxProperties": 20,
+            "title": "Answers"
+          },
+          "presented_questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApplicationQuestion"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Presented Questions"
+          },
           "name": {
             "type": "string",
             "maxLength": 120,
@@ -7109,6 +9580,77 @@
       },
       "ApplicationOut": {
         "properties": {
+          "skills": {
+            "items": {
+              "type": "string",
+              "maxLength": 60,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Skills"
+          },
+          "ranked_project_interests": {
+            "items": {
+              "type": "string",
+              "maxLength": 160,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 10,
+            "title": "Ranked Project Interests"
+          },
+          "publish_profile": {
+            "type": "boolean",
+            "title": "Publish Profile",
+            "default": false
+          },
+          "publish_portrait": {
+            "type": "boolean",
+            "title": "Publish Portrait",
+            "default": false
+          },
+          "answers": {
+            "patternProperties": {
+              "^[A-Za-z][A-Za-z0-9_-]{0,47}$": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 2000
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "items": {
+                      "type": "string",
+                      "maxLength": 120,
+                      "minLength": 1
+                    },
+                    "type": "array",
+                    "maxItems": 20
+                  }
+                ]
+              }
+            },
+            "type": "object",
+            "maxProperties": 20,
+            "title": "Answers"
+          },
+          "question_snapshot": {
+            "items": {
+              "$ref": "#/components/schemas/ApplicationQuestion"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Question Snapshot"
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -7201,6 +9743,89 @@
         ],
         "title": "ApplicationOut"
       },
+      "ApplicationQuestion": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,47}$",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Label"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "short_text",
+              "long_text",
+              "number",
+              "boolean",
+              "single_choice",
+              "multiple_choice"
+            ],
+            "title": "Type"
+          },
+          "required": {
+            "type": "boolean",
+            "title": "Required",
+            "default": false
+          },
+          "options": {
+            "items": {
+              "type": "string",
+              "maxLength": 120,
+              "minLength": 1
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Options"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "label",
+          "type"
+        ],
+        "title": "ApplicationQuestion"
+      },
+      "ApplicationQuestionsUpdate": {
+        "properties": {
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/ApplicationQuestion"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "title": "Questions"
+          },
+          "previous_questions": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ApplicationQuestion"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Questions"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "questions"
+        ],
+        "title": "ApplicationQuestionsUpdate"
+      },
       "ApplicationUserOut": {
         "properties": {
           "id": {
@@ -7221,17 +9846,6 @@
               }
             ],
             "title": "Display Name"
-          },
-          "access_password": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Access Password"
           }
         },
         "type": "object",
@@ -7240,7 +9854,31 @@
           "email"
         ],
         "title": "ApplicationUserOut",
-        "description": "The user created on approval — password included for the admin's\ncopy/mailto distribution buttons."
+        "description": "The user created on approval. Safe to list again."
+      },
+      "AttendanceChange": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "drop",
+              "reinstate"
+            ],
+            "title": "Action"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action",
+          "reason"
+        ],
+        "title": "AttendanceChange"
       },
       "AuditEntry": {
         "properties": {
@@ -7311,6 +9949,209 @@
         ],
         "title": "AuditEntry",
         "description": "One row of the event's transition history."
+      },
+      "AwardDraft": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "criteria": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Criteria"
+          },
+          "electorate": {
+            "type": "string",
+            "enum": [
+              "jury",
+              "audience"
+            ],
+            "title": "Electorate"
+          },
+          "judge_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Judge Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title",
+          "criteria",
+          "electorate"
+        ],
+        "title": "AwardDraft"
+      },
+      "Awards": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/Category"
+            },
+            "type": "array",
+            "title": "Categories"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled",
+          "categories"
+        ],
+        "title": "Awards"
+      },
+      "Backup": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "title": "Size Bytes"
+          },
+          "download_url": {
+            "type": "string",
+            "title": "Download Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "created_at",
+          "size_bytes",
+          "download_url"
+        ],
+        "title": "Backup"
+      },
+      "BackupStatus": {
+        "properties": {
+          "backups": {
+            "items": {
+              "$ref": "#/components/schemas/Backup"
+            },
+            "type": "array",
+            "title": "Backups"
+          },
+          "age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age Seconds"
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "title": "Interval Minutes"
+          },
+          "retention": {
+            "type": "integer",
+            "title": "Retention"
+          },
+          "scheduled": {
+            "type": "boolean",
+            "title": "Scheduled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "backups",
+          "age_seconds",
+          "interval_minutes",
+          "retention",
+          "scheduled"
+        ],
+        "title": "BackupStatus"
+      },
+      "Ballot": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "criteria": {
+            "type": "string",
+            "title": "Criteria"
+          },
+          "electorate": {
+            "type": "string",
+            "enum": [
+              "jury",
+              "audience"
+            ],
+            "title": "Electorate"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "open",
+              "closed",
+              "published"
+            ],
+            "title": "State"
+          },
+          "winners": {
+            "items": {
+              "$ref": "#/components/schemas/Nominee"
+            },
+            "type": "array",
+            "title": "Winners"
+          },
+          "choices": {
+            "items": {
+              "$ref": "#/components/schemas/Nominee"
+            },
+            "type": "array",
+            "title": "Choices"
+          },
+          "voted_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voted For"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "criteria",
+          "electorate",
+          "state",
+          "choices",
+          "voted_for"
+        ],
+        "title": "Ballot"
       },
       "BlockIPRequest": {
         "properties": {
@@ -7504,6 +10345,56 @@
         ],
         "title": "Body_upload_wasm_api_admin_scoring_upload_wasm_post"
       },
+      "Category": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "criteria": {
+            "type": "string",
+            "title": "Criteria"
+          },
+          "electorate": {
+            "type": "string",
+            "enum": [
+              "jury",
+              "audience"
+            ],
+            "title": "Electorate"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "open",
+              "closed",
+              "published"
+            ],
+            "title": "State"
+          },
+          "winners": {
+            "items": {
+              "$ref": "#/components/schemas/Nominee"
+            },
+            "type": "array",
+            "title": "Winners"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "criteria",
+          "electorate",
+          "state"
+        ],
+        "title": "Category"
+      },
       "CommitResponse": {
         "properties": {
           "sha": {
@@ -7587,12 +10478,203 @@
         ],
         "title": "CommitResponse"
       },
+      "CsvCreatedUser": {
+        "properties": {
+          "application_id": {
+            "type": "string",
+            "title": "Application Id"
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "team": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting",
+            "default": false
+          },
+          "team_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team Note"
+          },
+          "access_password": {
+            "type": "string",
+            "title": "Access Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "application_id",
+          "user_id",
+          "name",
+          "email",
+          "team",
+          "access_password"
+        ],
+        "title": "CsvCreatedUser"
+      },
+      "CsvImportError": {
+        "properties": {
+          "row": {
+            "type": "integer",
+            "title": "Row"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "row",
+          "reason"
+        ],
+        "title": "CsvImportError"
+      },
+      "CsvImportResponse": {
+        "properties": {
+          "created": {
+            "items": {
+              "$ref": "#/components/schemas/CsvCreatedUser"
+            },
+            "type": "array",
+            "title": "Created"
+          },
+          "skipped": {
+            "items": {
+              "$ref": "#/components/schemas/CsvSkippedUser"
+            },
+            "type": "array",
+            "title": "Skipped"
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/CsvImportError"
+            },
+            "type": "array",
+            "title": "Errors"
+          }
+        },
+        "type": "object",
+        "required": [
+          "created",
+          "skipped",
+          "errors"
+        ],
+        "title": "CsvImportResponse"
+      },
+      "CsvSkippedUser": {
+        "properties": {
+          "row": {
+            "type": "integer",
+            "title": "Row"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "row",
+          "reason",
+          "email"
+        ],
+        "title": "CsvSkippedUser"
+      },
+      "DeadlineExtension": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "register",
+              "teams",
+              "propose",
+              "submit"
+            ],
+            "title": "Action"
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Until"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "action",
+          "until",
+          "reason"
+        ],
+        "title": "DeadlineExtension"
+      },
       "EventConfig": {
         "properties": {
+          "action_phases": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "enum": [
+                "register",
+                "teams",
+                "propose",
+                "submit"
+              ]
+            },
+            "type": "object",
+            "title": "Action Phases"
+          },
           "registration_open": {
             "type": "boolean",
             "title": "Registration Open",
             "default": true
+          },
+          "event_capacity": {
+            "type": "integer",
+            "title": "Event Capacity",
+            "default": 0
+          },
+          "team_capacity": {
+            "type": "integer",
+            "title": "Team Capacity",
+            "default": 0
           },
           "submission_limit_per_participant": {
             "type": "integer",
@@ -7641,6 +10723,28 @@
       },
       "EventConfigUpdate": {
         "properties": {
+          "action_phases": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "register",
+                    "teams",
+                    "propose",
+                    "submit"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action Phases"
+          },
           "registration_open": {
             "anyOf": [
               {
@@ -7651,6 +10755,30 @@
               }
             ],
             "title": "Registration Open"
+          },
+          "event_capacity": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Capacity"
+          },
+          "team_capacity": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team Capacity"
           },
           "submission_limit_per_participant": {
             "anyOf": [
@@ -7736,6 +10864,63 @@
         "title": "EventConfigUpdate",
         "description": "Partial update of event configuration. Only set fields are changed."
       },
+      "EventMetaUpdate": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 50,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Type"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          },
+          "end": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End"
+          }
+        },
+        "type": "object",
+        "title": "EventMetaUpdate",
+        "description": "Partial update of the event's identity — title, type, dates.\n\nThese start as env-var placeholders; the admin panel owns them afterwards."
+      },
       "EventResponse": {
         "properties": {
           "id": {
@@ -7773,6 +10958,40 @@
           },
           "config": {
             "$ref": "#/components/schemas/EventConfig"
+          },
+          "auto_transitions": {
+            "type": "boolean",
+            "title": "Auto Transitions"
+          },
+          "actions": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "enum": [
+                "register",
+                "teams",
+                "propose",
+                "submit"
+              ]
+            },
+            "type": "object",
+            "title": "Actions"
+          },
+          "action_windows": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ActionWindow"
+            },
+            "propertyNames": {
+              "enum": [
+                "register",
+                "teams",
+                "propose",
+                "submit"
+              ]
+            },
+            "type": "object",
+            "title": "Action Windows"
           }
         },
         "type": "object",
@@ -7783,7 +11002,10 @@
           "state",
           "start",
           "end",
-          "config"
+          "config",
+          "auto_transitions",
+          "actions",
+          "action_windows"
         ],
         "title": "EventResponse",
         "description": "Public view of the event the container is hosting."
@@ -7910,6 +11132,11 @@
           "db_ok": {
             "type": "boolean",
             "title": "Db Ok"
+          },
+          "demo_stages": {
+            "type": "boolean",
+            "title": "Demo Stages",
+            "default": false
           }
         },
         "type": "object",
@@ -7923,6 +11150,63 @@
         ],
         "title": "HealthResponse",
         "description": "Schema for the ``GET /api/health`` response.\n\nAttributes:\n    status:             Always ``\"ok\"`` when the endpoint is reachable.\n    version:            Application version string (e.g. ``\"0.1.0\"``).\n    event_id:           Configured event identifier from ``EVENT_ID``.\n    event_state:        Current ritual state (``DRAFT`` | ``OPEN`` | ``FROZEN`` |\n                        ``FINAL`` | ``ARCHIVED``).  Placeholder until Step 02.\n    persistent_storage: ``True`` if ``/data`` appears to be a non-ephemeral mount.\n                        ``False`` means data will be lost on container restart.\n    db_ok:              ``True`` if a trivial ``SELECT 1`` against the SQLite\n                        database succeeds."
+      },
+      "IssuedApplicationUser": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "access_password": {
+            "type": "string",
+            "title": "Access Password"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "email",
+          "access_password",
+          "is_waiting"
+        ],
+        "title": "IssuedApplicationUser"
+      },
+      "Judge": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "label": {
+            "type": "string",
+            "title": "Label"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "label"
+        ],
+        "title": "Judge"
       },
       "LeaderboardEntry": {
         "properties": {
@@ -7952,6 +11236,16 @@
               }
             ],
             "title": "Last Submission At"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LeaderboardProject"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -7985,6 +11279,35 @@
           "type"
         ],
         "title": "LeaderboardParticipant"
+      },
+      "LeaderboardProject": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "track_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Track Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "title": "LeaderboardProject"
       },
       "LeaderboardResponse": {
         "properties": {
@@ -8177,6 +11500,16 @@
             ],
             "title": "Display Name"
           },
+          "publish_profile": {
+            "type": "boolean",
+            "title": "Publish Profile",
+            "default": false
+          },
+          "publish_portrait": {
+            "type": "boolean",
+            "title": "Publish Portrait",
+            "default": false
+          },
           "participant": {
             "anyOf": [
               {
@@ -8188,6 +11521,14 @@
               }
             ],
             "title": "Participant"
+          },
+          "participants": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Participants"
           },
           "portrait": {
             "anyOf": [
@@ -8207,6 +11548,64 @@
           "role"
         ],
         "title": "MeResponse"
+      },
+      "MemberMove": {
+        "properties": {
+          "member_id": {
+            "type": "string",
+            "title": "Member Id"
+          },
+          "team_id": {
+            "type": "string",
+            "title": "Team Id"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "minLength": 1,
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "member_id",
+          "team_id",
+          "reason"
+        ],
+        "title": "MemberMove"
+      },
+      "Nominee": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "title": "Submission Id"
+          },
+          "project_id": {
+            "type": "string",
+            "title": "Project Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "participant": {
+            "type": "string",
+            "title": "Participant"
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "submission_id",
+          "project_id",
+          "title",
+          "participant",
+          "version"
+        ],
+        "title": "Nominee"
       },
       "PageCreate": {
         "properties": {
@@ -8255,6 +11654,10 @@
             "type": "string",
             "title": "Id"
           },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
           "event_id": {
             "type": "string",
             "title": "Event Id"
@@ -8300,6 +11703,7 @@
         "type": "object",
         "required": [
           "id",
+          "slug",
           "event_id",
           "title",
           "content",
@@ -8420,6 +11824,88 @@
         ],
         "title": "ParticipantCreate"
       },
+      "ParticipantDetailResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "affiliation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Affiliation"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting",
+            "default": false
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/RelatedProject"
+            },
+            "type": "array",
+            "title": "Projects"
+          },
+          "teams": {
+            "items": {
+              "$ref": "#/components/schemas/RelatedTeam"
+            },
+            "type": "array",
+            "title": "Teams"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/TeamMemberPublic"
+            },
+            "type": "array",
+            "title": "Members"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "event_id",
+          "type",
+          "display_name",
+          "status"
+        ],
+        "title": "ParticipantDetailResponse",
+        "description": "Public detail: the participant plus what it is bound to — the projects\nit proposed, the teams its people belong to, and (for teams) the roster."
+      },
       "ParticipantListResponse": {
         "properties": {
           "participants": {
@@ -8468,6 +11954,17 @@
               }
             ],
             "title": "User Id"
+          },
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
           },
           "display_name": {
             "anyOf": [
@@ -8539,6 +12036,17 @@
             "type": "boolean",
             "title": "Is Waiting",
             "default": false
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
           }
         },
         "type": "object",
@@ -8794,6 +12302,61 @@
         ],
         "title": "PhaseResponse"
       },
+      "PhaseUpdate": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 80,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "starts_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Starts At"
+          },
+          "ends_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ends At"
+          }
+        },
+        "type": "object",
+        "title": "PhaseUpdate"
+      },
       "PortraitInfo": {
         "properties": {
           "url": {
@@ -8998,6 +12561,96 @@
         ],
         "title": "ProjectStatusUpdate"
       },
+      "PublicPreset": {
+        "properties": {
+          "theme": {
+            "type": "string",
+            "enum": [
+              "hacker-solarpunk",
+              "paper-grimoire"
+            ],
+            "title": "Theme"
+          },
+          "welcome": {
+            "type": "string",
+            "maxLength": 400,
+            "minLength": 1,
+            "title": "Welcome"
+          },
+          "location": {
+            "type": "string",
+            "maxLength": 140,
+            "minLength": 1,
+            "title": "Location"
+          },
+          "application_intro": {
+            "type": "string",
+            "maxLength": 600,
+            "minLength": 1,
+            "title": "Application Intro"
+          },
+          "organizer_email": {
+            "type": "string",
+            "maxLength": 254,
+            "pattern": "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$",
+            "title": "Organizer Email"
+          },
+          "credential_subject": {
+            "type": "string",
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^\\r\\n]+$",
+            "title": "Credential Subject"
+          },
+          "credential_intro": {
+            "type": "string",
+            "maxLength": 400,
+            "minLength": 1,
+            "title": "Credential Intro"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "theme",
+          "welcome",
+          "location",
+          "application_intro",
+          "organizer_email",
+          "credential_subject",
+          "credential_intro"
+        ],
+        "title": "PublicPreset",
+        "description": "The only preset fields served directly to a browser."
+      },
+      "PublicationUpdate": {
+        "properties": {
+          "publish_profile": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publish Profile"
+          },
+          "publish_portrait": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Publish Portrait"
+          }
+        },
+        "type": "object",
+        "title": "PublicationUpdate"
+      },
       "PushGithubRequest": {
         "properties": {
           "branch": {
@@ -9026,6 +12679,63 @@
         "type": "object",
         "title": "PushGithubRequest"
       },
+      "RelatedProject": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "track_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Track Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "status"
+        ],
+        "title": "RelatedProject"
+      },
+      "RelatedTeam": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "role_in_team": {
+            "type": "string",
+            "title": "Role In Team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "display_name",
+          "role_in_team"
+        ],
+        "title": "RelatedTeam"
+      },
       "RepoAttachRequest": {
         "properties": {
           "url": {
@@ -9050,6 +12760,26 @@
           "url"
         ],
         "title": "RepoAttachRequest"
+      },
+      "RepoListResponse": {
+        "properties": {
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit",
+            "default": false
+          },
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryResponse"
+            },
+            "type": "array",
+            "title": "Repositories",
+            "default": []
+          }
+        },
+        "type": "object",
+        "title": "RepoListResponse",
+        "description": "The project's repositories plus whether the asker may modify them."
       },
       "RepositoryResponse": {
         "properties": {
@@ -9175,6 +12905,186 @@
           "repo"
         ],
         "title": "RepositoryResponse"
+      },
+      "Roster": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/RosterEntry"
+            },
+            "type": "array",
+            "title": "Entries"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/RosterCounts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "entries",
+          "totals"
+        ],
+        "title": "Roster"
+      },
+      "RosterCounts": {
+        "properties": {
+          "confirmed": {
+            "type": "integer",
+            "title": "Confirmed",
+            "default": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "title": "Waiting",
+            "default": 0
+          },
+          "teams": {
+            "type": "integer",
+            "title": "Teams",
+            "default": 0
+          },
+          "agents": {
+            "type": "integer",
+            "title": "Agents",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "RosterCounts"
+      },
+      "RosterEntry": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/RosterMember"
+            },
+            "type": "array",
+            "title": "Members"
+          },
+          "final_count": {
+            "type": "integer",
+            "title": "Final Count",
+            "default": 0
+          },
+          "draft_count": {
+            "type": "integer",
+            "title": "Draft Count",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "display_name",
+          "status",
+          "is_waiting"
+        ],
+        "title": "RosterEntry"
+      },
+      "RosterMember": {
+        "properties": {
+          "member_id": {
+            "type": "string",
+            "title": "Member Id"
+          },
+          "role_in_team": {
+            "type": "string",
+            "title": "Role In Team"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          },
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "application_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application Id"
+          },
+          "application_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Application Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "member_id",
+          "role_in_team"
+        ],
+        "title": "RosterMember"
       },
       "ScoreCreate": {
         "properties": {
@@ -9490,6 +13400,10 @@
             "type": "string",
             "title": "Id"
           },
+          "is_public": {
+            "type": "boolean",
+            "title": "Is Public"
+          },
           "submission_id": {
             "type": "string",
             "title": "Submission Id"
@@ -9526,6 +13440,7 @@
         "type": "object",
         "required": [
           "id",
+          "is_public",
           "submission_id",
           "filename",
           "mime_type",
@@ -9864,6 +13779,32 @@
         ],
         "title": "TaskResponse"
       },
+      "TeamAgentAdd": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "agent_id"
+        ],
+        "title": "TeamAgentAdd"
+      },
+      "TeamCaptainTransfer": {
+        "properties": {
+          "member_id": {
+            "type": "string",
+            "title": "Member Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "member_id"
+        ],
+        "title": "TeamCaptainTransfer"
+      },
       "TeamCreate": {
         "properties": {
           "display_name": {
@@ -9904,6 +13845,97 @@
           "display_name"
         ],
         "title": "TeamCreate"
+      },
+      "TeamMemberPublic": {
+        "properties": {
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "role_in_team": {
+            "type": "string",
+            "title": "Role In Team"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "default": "human"
+          }
+        },
+        "type": "object",
+        "required": [
+          "display_name",
+          "role_in_team"
+        ],
+        "title": "TeamMemberPublic",
+        "description": "A team member as shown publicly — name, role, and whether the seat is\nheld by a human or an autonomous agent. Never the email."
+      },
+      "TeamPublicResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "affiliation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Affiliation"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting",
+            "default": false
+          },
+          "image": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/TeamMemberPublic"
+            },
+            "type": "array",
+            "title": "Members"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "event_id",
+          "type",
+          "display_name",
+          "status"
+        ],
+        "title": "TeamPublicResponse"
       },
       "TeamResponse": {
         "properties": {
@@ -10077,6 +14109,37 @@
         ],
         "title": "TrackResponse"
       },
+      "TrackUpdate": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 80,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 500
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "title": "TrackUpdate"
+      },
       "UpdateRoleInput": {
         "properties": {
           "role": {
@@ -10178,17 +14241,6 @@
             "type": "string",
             "title": "Status"
           },
-          "access_password": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Access Password"
-          },
           "created_at": {
             "type": "string",
             "format": "date-time",
@@ -10216,6 +14268,74 @@
           "created_at"
         ],
         "title": "UserDetail"
+      },
+      "UserKeyIssued": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "last_login_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Login At"
+          },
+          "access_password": {
+            "type": "string",
+            "title": "Access Password"
+          },
+          "is_waiting": {
+            "type": "boolean",
+            "title": "Is Waiting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "email",
+          "role",
+          "status",
+          "created_at",
+          "access_password",
+          "is_waiting"
+        ],
+        "title": "UserKeyIssued",
+        "description": "A reissued key is returned only to the keeper who requested it."
       },
       "UserListResponse": {
         "properties": {
@@ -10303,6 +14423,39 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "Vote": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "title": "Submission Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "submission_id"
+        ],
+        "title": "Vote"
+      },
+      "VoteReceipt": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "title": "Submission Id"
+          },
+          "award_id": {
+            "type": "string",
+            "title": "Award Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "submission_id",
+          "award_id"
+        ],
+        "title": "VoteReceipt"
       }
     }
   },
@@ -10326,6 +14479,10 @@
     {
       "name": "applications",
       "description": "Petitions to join — filed publicly, decided by the keeper."
+    },
+    {
+      "name": "announcements",
+      "description": "Dispatches from the keeper, shown under the hero."
     },
     {
       "name": "me",

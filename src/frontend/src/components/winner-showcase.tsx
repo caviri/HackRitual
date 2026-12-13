@@ -1,8 +1,11 @@
 import { AsciiDivider } from './ascii-divider';
+import Link from 'next/link';
 import type { ProposalMock } from '../lib/mocks';
 
+export type Winner = Omit<ProposalMock, 'id'> & { id: string | number; href?: string };
+
 interface Props {
-  winners: ProposalMock[];
+  winners: Winner[];
 }
 
 const RANK_GLYPH = ['◆', '◇', '▰'];
@@ -28,9 +31,9 @@ export function WinnerShowcase({ winners }: Props) {
 
               <header className="flex items-center justify-between mb-4 relative">
                 <span className={`font-mono uppercase tracking-widest text-[0.7rem] ${fontColor}`}>
-                  {RANK_GLYPH[i]} {RANK_LABEL[i]}
+                  {RANK_GLYPH[i]} {RANK_LABEL[(w.rank ?? i + 1) - 1] ?? `#${w.rank}`}
                 </span>
-                {w.score && (
+                {w.score != null && (
                   <span className="font-mono text-[0.78rem] tabular-nums text-fg-muted">
                     {w.score.toFixed(1)}
                   </span>
@@ -38,7 +41,7 @@ export function WinnerShowcase({ winners }: Props) {
               </header>
 
               <h3 className="font-display italic text-2xl mb-2 text-fg relative">
-                {w.title}
+                {w.href ? <Link href={w.href} className="hover:underline">{w.title}</Link> : w.title}
               </h3>
               <p className="font-mono text-[0.72rem] uppercase tracking-wider text-warm mb-3">
                 [{w.track}]

@@ -32,7 +32,7 @@ JWT payload:
 ```json
 {
   "sub": "<user_id>",
-  "role": "user | admin",
+  "role": "user | judge | admin",
   "exp": 1234567890
 }
 ```
@@ -71,6 +71,22 @@ scores, agents, event, admin, …). The lifecycle is
 `DRAFT → OPEN → FROZEN → FINAL → ARCHIVED`; submissions are accepted only while
 `OPEN`.
 
+## Writing safely
+
+Read `GET /api/event` for allowed actions and deadlines. Use the membership
+list in `GET /api/auth/me` to choose a solo or team participant.
+When creating an application, team, project or submission, send an
+`Idempotency-Key` header with a fresh random value. Keep the same value and
+body for a retry after losing the response. Persist the returned record ID.
+Reusing a key with a changed body returns HTTP 409.
+
+A draft can be edited through `PATCH /api/submissions/{id}`. Attach private
+evidence via `POST /api/submissions/{id}/files`. Use `POST /api/uploads`
+only for images intended for public viewing. A hand-in may include the
+last text edits and `"status": "final"` in the same PATCH. The server checks
+the deadline and rescoring rules in that transaction. Public readers see
+eligible final submissions without the private payload or attachments.
+
 ## Build your own client / frontend
 
 A ready-to-use skill with runnable helpers lives at
@@ -88,7 +104,8 @@ flows end to end.
 
 ## Response Format
 
-All responses are JSON. Errors follow a consistent envelope:
+Most resources return JSON. Downloads, the HTML showcase and empty responses
+use their documented formats. A typical error body looks like this.
 
 ```json
 {
@@ -100,13 +117,17 @@ Validation errors (422) include field-level details per FastAPI defaults.
 
 ---
 
-## Rate Limits (MVP-2, Step 15)
+## Rate limits
 
-| Endpoint group | Limit |
-|---------------|-------|
-| `POST /api/auth/login` | 10 failed attempts / 15 min per IP |
-| `POST /api/submissions` | Configurable per event (default: 10 / hour per participant) |
-| Agent API endpoints | Configurable per agent |
+The default middleware gives anonymous visitors sharing a network prefix
+separate budgets for 600 reads and 60 writes per minute. Session requests
+use a per-session allowance of 120 per minute per group. Agent routes have
+a 60 per minute allowance per key per group. HTTP 429 includes `Retry-After`
+in seconds. Health probes are exempt.
+
+Failed sign-ins have a separate limit of ten per IP in 15 minutes. A
+participant may create ten non-withdrawn submission versions per 24 hours
+by default. The keeper can configure this limit and rolling window.
 
 ---
 

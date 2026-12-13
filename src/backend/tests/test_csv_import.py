@@ -18,6 +18,13 @@ import uuid
 
 import pytest
 
+from tests.test_event import _reset_event
+
+
+@pytest.fixture(autouse=True)
+def open_intake():
+    _reset_event("OPEN")
+
 
 def _admin_cookie():
     from app.database import SessionLocal
@@ -57,11 +64,20 @@ async def test_import_creates_users_with_passwords(client):
         cookie,
     )
     assert resp.status_code == 200, resp.text
+    assert "no-store" in resp.headers["cache-control"]
     body = resp.json()
     assert len(body["created"]) == 2
     assert body["skipped"] == [] and body["errors"] == []
     for row in body["created"]:
         assert re.fullmatch(r"[a-z]+-[a-z]+-\d{4}", row["access_password"])
+
+    repeated = await _upload(client, f"name,email\nAda Hart,{e1}\n", cookie)
+    assert repeated.json()["created"] == []
+    applications = await client.get("/api/admin/applications", cookies={"session": cookie})
+    assert e1 in applications.text
+    for response in (applications, repeated):
+        assert "access_password" not in response.text
+        assert body["created"][0]["access_password"] not in response.text
 
     # The application trail records the import source.
     from app.database import SessionLocal

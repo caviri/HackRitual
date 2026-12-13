@@ -121,15 +121,18 @@ async def login(
     metrics_service.increment(db, "logins_count")
     db.commit()
 
-    # ── Auto-create a solo human Participant in the current event so the
-    # user can propose projects and create submissions immediately. Skip
-    # silently if registration is closed (FROZEN/FINAL/ARCHIVED) or if the
-    # user already has a participant.
+    # A keeper, judge or moderator signing in does not occupy an attendee seat.
+    # Approvals already have a profile. Provision legacy attendee accounts on
+    # first login only while the event still accepts them.
+    if user.role != "user":
+        return LoginResponse(user=UserOut.model_validate(user))
     try:
         from app.config import settings as _settings
         from app.models.participant import Participant
         from app.models.participant_member import ParticipantMember
+        from app.services.event import event_for_write
 
+        event = event_for_write(db)
         already = (
             db.query(Participant)
             .join(ParticipantMember, ParticipantMember.participant_id == Participant.id)
@@ -140,15 +143,17 @@ async def login(
             .first()
         )
         if not already:
+            from app.models.application import Application
             from app.schemas.participants import ParticipantCreate
-            from app.services.participants import (
-                can_register_participant,
-                create_solo_participant,
-                get_event_state,
-            )
+            from app.services.event import event_actions
+            from app.services.participants import create_solo_participant
 
-            state = get_event_state(db)
-            if can_register_participant(state):
+            # A keeper's approval reserves admission, including when the
+            # person's first login follows closure of the public form.
+            approved = db.query(Application).filter_by(user_id=user.id, status="approved").first()
+            if event.state in {"DRAFT", "OPEN"} and (
+                approved or event_actions(db, event)["register"]
+            ):
                 handle = user.display_name or user.email.split("@")[0]
                 create_solo_participant(
                     db,
@@ -159,8 +164,8 @@ async def login(
                 # create_solo_participant flushes but does not commit
                 db.commit()
     except Exception:
-        # Never block signin on participant-create failure.
         db.rollback()
+        logger.exception("Could not create a participant profile on sign-in")
 
     return LoginResponse(user=UserOut.model_validate(user))
 
@@ -224,47 +229,6 @@ async def me(
     db: Session = Depends(get_db),
 ) -> MeResponse:
     """Return the identity of the current bearer. Raises 401 if not authenticated."""
-    from app.config import settings
-    from app.models.participant import Participant
-    from app.models.participant_member import ParticipantMember
-    from app.schemas.auth import PortraitInfo
+    from app.services.profile import profile_response
 
-    portrait = None
-    if user.portrait_path:
-        portrait = PortraitInfo(
-            url=f"/uploads/{user.portrait_path}",
-            effect=user.portrait_effect,
-            contrast=user.portrait_contrast,
-            brightness=user.portrait_brightness,
-            scale=user.portrait_scale,
-        )
-
-    # Resolve the user's participant in the current event (if any).
-    participant_dict = None
-    p = (
-        db.query(Participant)
-        .join(ParticipantMember, ParticipantMember.participant_id == Participant.id)
-        .filter(
-            Participant.event_id == settings.event_id,
-            ParticipantMember.user_id == user.id,
-        )
-        .first()
-    )
-    if p:
-        participant_dict = {
-            "id": p.id,
-            "display_name": p.display_name,
-            "type": p.type,
-            "status": p.status,
-            "is_waiting": bool(p.is_waiting),
-            "affiliation": p.affiliation,
-        }
-
-    return MeResponse(
-        id=user.id,
-        email=user.email,
-        role=user.role,
-        display_name=user.display_name,
-        participant=participant_dict,
-        portrait=portrait,
-    )
+    return profile_response(db, user)

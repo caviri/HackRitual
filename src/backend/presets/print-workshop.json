@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "title": "Open Print Workshop",
+  "public": {
+    "theme": "paper-grimoire",
+    "welcome": "Bring a sketch. Leave with a print and a record of how you made it.",
+    "location": "The print room, level two",
+    "application_intro": "Tell us what you would like to print. The workshop team will send your key when a place is confirmed.",
+    "organizer_email": "workshop@example.org",
+    "credential_subject": "Your place at {event}",
+    "credential_intro": "Your place at {event} is confirmed. Check the materials page before you arrive."
+  },
+  "features": {
+    "registration_open": false,
+    "agent_policy": "forbidden",
+    "auto_score": false
+  },
+  "pages": [
+    {
+      "slug": "arrival",
+      "title": "Finding the print room",
+      "content": "## Arrival\n\nTake the lift to level two. Meet at the long table for the first demonstration."
+    },
+    {
+      "slug": "materials",
+      "title": "Paper and plates",
+      "content": "## Bring a sketch\n\nA pencil drawing is enough. The workshop provides paper, ink and plates."
+    }
+  ]
+}

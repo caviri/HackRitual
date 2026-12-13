@@ -1,22 +1,9 @@
 'use client';
 
-import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../../components/page-header';
 import { CMS_PAGES } from '../../../lib/mocks';
 import { api, ApiError, backendPresent, type PageDTO } from '../../../lib/api';
-
-function slugify(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-/** "The Rites" → "rites" — the slug the public /pages/ route resolves. */
-function pageSlug(title: string): string {
-  return slugify(title.replace(/^(the|a few|a|an)\s+/i, ''));
-}
 
 interface Row {
   key: string;
@@ -52,7 +39,7 @@ export default function AdminPagesPage() {
 
   useEffect(() => {
     void backendPresent().then(async (ok) => {
-      if (ok) setLivePages(await api.pages());
+      if (ok) setLivePages(await api.pages(false));
       setLive(ok);
     });
   }, []);
@@ -135,7 +122,7 @@ export default function AdminPagesPage() {
     live !== false
       ? livePages.map((p) => ({
           key: p.id,
-          slug: pageSlug(p.title),
+          slug: p.slug,
           title: p.title,
           blurb: p.content.split(/\n\n+/)[0].slice(0, 160),
           visible: p.visible,
@@ -158,7 +145,7 @@ export default function AdminPagesPage() {
       <PageHeader
         prompt="ritual.admin.pages()"
         title="Content Pages"
-        subtitle="Long-form pages the organisers author. Rules, schedule, sponsor info. Rendered as prose."
+        subtitle="Public links survive title changes. Use headings, lists, **bold**, inline code and [links](/timeline/). Raw HTML stays plain text."
         chip={`${rows.length} authored`}
       />
       <section className="mx-auto w-full max-w-4xl px-6 py-10 space-y-4">
@@ -243,12 +230,14 @@ export default function AdminPagesPage() {
                 </header>
                 <p className="text-fg-muted text-[0.92rem] mb-4">{p.blurb}</p>
                 <div className="flex flex-wrap gap-3 font-mono text-[0.72rem] uppercase tracking-widest items-center">
-                  <Link
-                    href={`/pages/${p.slug}/`}
-                    className="text-primary hover:underline"
-                  >
-                    ▸ view
-                  </Link>
+                  {p.visible && (
+                    <a
+                      href={live ? `/pages/${p.slug}/` : `/pages/?slug=${p.slug}`}
+                      className="text-primary hover:underline"
+                    >
+                      ▸ view
+                    </a>
+                  )}
                   {live === true && p.dto && (
                     <>
                       <button

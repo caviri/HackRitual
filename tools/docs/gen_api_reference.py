@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Generate a complete Markdown API reference from the OpenAPI snapshot.
 
-Source of truth is docs/openapi.json (regenerated from the live app). This
-renders every path + operation grouped by tag, with auth, parameters, request
-bodies, responses, and a schema appendix — enough for anyone to build their own
-frontend or client without reading the backend source.
+Run without flags to render the checked-in JSON using the standard library.
+To regenerate both files or check them for drift, use the locked backend environment.
 
-Usage (no args; paths are relative to the repo root):
-    python tools/docs/gen_api_reference.py
+    cd src/backend
+    uv run --locked python ../../tools/docs/gen_api_reference.py --from-app
+    uv run --locked python ../../tools/docs/gen_api_reference.py --check
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import sys
+import tempfile
+from contextlib import chdir
+from pathlib import Path
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SPEC = os.path.join(ROOT, "docs", "openapi.json")
@@ -37,7 +42,7 @@ def schema_label(schema: dict | None) -> str:
         return f"array of {schema_label(schema.get('items'))}"
     if "anyOf" in schema or "oneOf" in schema:
         parts = schema.get("anyOf") or schema.get("oneOf")
-        return " | ".join(schema_label(p) for p in parts)
+        return " or ".join(schema_label(p) for p in parts)
     t = schema.get("type", "object")
     if schema.get("enum"):
         return f"{t} (enum: {', '.join(map(str, schema['enum']))})"
@@ -87,10 +92,26 @@ def render_responses(responses: dict) -> list[str]:
     return out
 
 
-def main() -> None:
-    with open(SPEC, encoding="utf-8") as f:
-        spec = json.load(f)
+def app_spec() -> dict:
+    """Import the app without starting workers, reading a local .env or opening live data."""
+    sys.path.insert(0, os.path.join(ROOT, "src", "backend"))
+    with tempfile.TemporaryDirectory(prefix="hackritual-spec-") as tmp, chdir(tmp):
+        env = {
+            "APP_BASE_URL": "http://localhost:7860",
+            "JWT_SECRET": "isolated-openapi-generation-only",
+            "ADMIN_SEED_EMAILS": "docs@example.org",
+            "ADMIN_PASSWORD": "isolated-docs",
+            "DB_PATH": str(Path(tmp) / "schema.db"),
+            "UPLOAD_DIR": str(Path(tmp) / "uploads"),
+            "ENABLE_WORKER": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            from app.main import app
 
+            return app.openapi()
+
+
+def render(spec: dict) -> str:
     info = spec.get("info", {})
     tags_meta = {t["name"]: t.get("description", "") for t in spec.get("tags", [])}
     paths = spec.get("paths", {})
@@ -111,8 +132,8 @@ def main() -> None:
     lines.append("# API Reference")
     lines.append("")
     lines.append(
-        f"> Auto-generated from [`openapi.json`](openapi.json) — **do not edit by hand**. "
-        f"Regenerate with `python tools/docs/gen_api_reference.py`."
+        "> Auto-generated from [`openapi.json`](openapi.json) — **do not edit by hand**. "
+        "Regenerate from the repository root with `make api-docs`."
     )
     lines.append("")
     lines.append(
@@ -201,9 +222,31 @@ def main() -> None:
                 )
             lines.append("")
 
-    with open(OUT, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    print(f"wrote {OUT}: {op_count} operations, {len(schemas)} schemas")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--from-app", action="store_true", help="Regenerate both files from FastAPI")
+    mode.add_argument("--check", action="store_true", help="Fail if either committed file is stale")
+    args = parser.parse_args()
+    files = {}
+    if args.from_app or args.check:
+        spec = app_spec()
+        files[Path(SPEC)] = json.dumps(spec, indent=2, ensure_ascii=False) + "\n"
+    else:
+        spec = json.loads(Path(SPEC).read_text(encoding="utf-8"))
+    files[Path(OUT)] = render(spec)
+    if args.check:
+        for path, expected in files.items():
+            if not path.is_file() or path.read_text(encoding="utf-8") != expected:
+                raise SystemExit(f"{path.name} is stale. Run 'make api-docs' and review the changes.")
+        print("OpenAPI snapshot and Markdown reference match the app.")
+    else:
+        for path, contents in files.items():
+            path.write_text(contents, encoding="utf-8", newline="\n")
+            print(f"Wrote {path}")
 
 
 if __name__ == "__main__":

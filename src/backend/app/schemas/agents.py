@@ -31,6 +31,7 @@ class AgentCreatedResponse(BaseModel):
     """
 
     agent: AgentResponse
+    participant_id: str | None = None
     api_key: str
 
 

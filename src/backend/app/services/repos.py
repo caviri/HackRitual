@@ -1,9 +1,7 @@
 """Repository discovery + commit fetching.
 
-GitHub-only for v1 (other hosts follow the same pattern). All requests go
-to the public REST API. An optional `GITHUB_TOKEN` env var bumps the rate
-limit from 60/hr to 5000/hr — no per-user OAuth needed because we only
-read public repos.
+Read public repositories through the GitHub API. Optional polling credentials
+are separate from the organizer's archive publishing token.
 
 The fetcher is *defensive* — any network or parsing failure is recorded
 on the Repository's `polling_error` field, never raised up to the caller.
@@ -22,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.models.repository import RepoCommit, Repository
 
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("HACKRITUAL_GITHUB_TOKEN")
+GITHUB_TOKEN = os.environ.get("HACKRITUAL_GITHUB_TOKEN")
 DEFAULT_TTL = timedelta(minutes=5)
 MAX_COMMITS_PER_BRANCH = 8
 MAX_BRANCHES_SCANNED = 4  # default branch + 3 most-recently-active
@@ -82,7 +80,7 @@ async def _gh_get(client: httpx.AsyncClient, path: str, **params: Any) -> Any:
     if resp.status_code == 404:
         raise RuntimeError(f"github: not found · {path}")
     if resp.status_code == 403 and "rate limit" in resp.text.lower():
-        raise RuntimeError("github: rate limit exceeded — set GITHUB_TOKEN to lift")
+        raise RuntimeError("github: rate limit exceeded — set HACKRITUAL_GITHUB_TOKEN to lift")
     if resp.status_code >= 400:
         raise RuntimeError(f"github {resp.status_code}: {resp.text[:200]}")
     return resp.json()
@@ -97,6 +95,10 @@ async def fetch_github(repo: Repository, db: Session) -> None:
     try:
         async with httpx.AsyncClient() as client:
             meta = await _gh_get(client, f"/repos/{repo.owner}/{repo.repo}")
+            if meta.get("private") is not False or meta.get("visibility", "public") != "public":
+                db.query(RepoCommit).filter(RepoCommit.repository_id == repo.id).delete()
+                repo.default_branch = repo.description = repo.stars = repo.last_pushed_at = None
+                raise RuntimeError("Only public repositories can be displayed.")
             repo.default_branch = meta.get("default_branch")
             repo.description = meta.get("description")
             repo.stars = meta.get("stargazers_count")
@@ -124,8 +126,9 @@ async def fetch_github(repo: Repository, db: Session) -> None:
             if not scan_order and branch_names:
                 scan_order = branch_names[:1]
 
-            # Replace cached commits with the freshly-fetched set.
-            db.query(RepoCommit).filter(RepoCommit.repository_id == repo.id).delete()
+            # Stage all remote reads before writing. Another participant may be
+            # finalizing a submission while we are waiting for the host.
+            fresh = []
             seen_sha: set[str] = set()
             for branch_name in scan_order:
                 try:
@@ -147,7 +150,7 @@ async def fetch_github(repo: Repository, db: Session) -> None:
                     commit_obj = c.get("commit") or {}
                     author_obj = commit_obj.get("author") or {}
                     gh_author = c.get("author") or {}
-                    db.add(
+                    fresh.append(
                         RepoCommit(
                             repository_id=repo.id,
                             sha=sha,
@@ -161,6 +164,8 @@ async def fetch_github(repo: Repository, db: Session) -> None:
                             fetched_at=datetime.utcnow(),
                         )
                     )
+        db.query(RepoCommit).filter(RepoCommit.repository_id == repo.id).delete()
+        db.add_all(fresh)
         repo.polling_error = None
     except RuntimeError as e:
         repo.polling_error = str(e)

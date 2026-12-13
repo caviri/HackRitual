@@ -28,6 +28,7 @@ ImageEffect = Literal["none", "dither", "halftone"]
 def _normalise(im: Image.Image, max_side: int = 1024) -> Image.Image:
     """EXIF-rotate, RGB, bound the longer edge."""
     im = ImageOps.exif_transpose(im).convert("RGB")
+    im.info.clear()  # Discard camera, location and author metadata before encoding.
     w, h = im.size
     longest = max(w, h)
     if longest > max_side:

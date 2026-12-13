@@ -4,7 +4,8 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { PageHeader } from '../../components/page-header';
 import { DitheredImage } from '../../components/dithered-image';
-import { useStage } from '../../lib/use-stage';
+import { useEvent } from '../../lib/use-stage';
+import { ActionNotice, FormError, formError } from '../../components/event-form';
 import {
   api,
   backendPresent,
@@ -27,11 +28,34 @@ interface TeamRow {
 }
 
 export default function TeamsPage() {
-  const data = useStage();
+  const { stage: data, can, refresh } = useEvent();
   const [live, setLive] = useState<boolean | null>(null);
   const [real, setReal] = useState<TeamDTO[]>([]);
   const [projects, setProjects] = useState<ProjectDTO[]>([]);
   const [tracks, setTracks] = useState<TrackDTO[]>([]);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [joined, setJoined] = useState<TeamDTO>();
+
+  async function join(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy || !can('teams') || !code.trim()) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const team = await api.joinTeam(code.trim());
+      if (!team?.id || !team.display_name) throw new Error('Missing team receipt');
+      setJoined(team);
+      setCode('');
+      setReal(await api.teams());
+    } catch (err) {
+      setError(formError(err));
+      void refresh();
+    } finally {
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
     void backendPresent().then(async (ok) => {
@@ -92,7 +116,7 @@ export default function TeamsPage() {
       }));
 
   const subtitle = {
-    DRAFT: 'No teams have formed yet. The first team will be inscribed when the gates open.',
+    DRAFT: 'Form a team or use the invite code from your captain.',
     OPEN: 'The teams currently at work. A team is any participant of type "team" — humans, agents, or a mix.',
     FROZEN: 'Teams in their final form. Membership is frozen alongside the submissions.',
     FINAL: 'Teams whose work has been judged. The named are named.',
@@ -109,10 +133,36 @@ export default function TeamsPage() {
       />
 
       <section className="mx-auto w-full max-w-6xl px-6 py-12">
-        <div className="flex justify-end mb-6">
-          <Link href="/teams/new/" className="btn !py-1.5 !px-3 !text-[0.7rem]">
-            ◆ form a team
-          </Link>
+        <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
+          {joined ? (
+            <p role="status">
+              Joined <Link className="text-primary underline" href={`/team/?id=${joined.id}`}>{joined.display_name}</Link>.
+              {' '}Choose this team when proposing or saving a draft.
+            </p>
+          ) : (
+            <form onSubmit={join} className="space-y-3">
+              <ActionNotice action="teams" />
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="block font-mono text-[0.72rem] text-fg-dim uppercase tracking-widest">
+                  invite code
+                  <input
+                    type="text" required autoComplete="off" autoCapitalize="none" spellCheck={false}
+                    value={code} onChange={(e) => setCode(e.target.value)} readOnly={busy || !can('teams')}
+                    className="mt-2 block w-full bg-bg-elev border border-rule text-fg text-[0.9rem] px-3 py-2"
+                  />
+                </label>
+                <button type="submit" className="btn" disabled={busy || !code.trim() || !can('teams')}>
+                  {busy ? 'joining…' : 'join team'}
+                </button>
+              </div>
+              <FormError message={error} />
+            </form>
+          )}
+          {can('teams') && (
+            <Link href="/teams/new/" className="btn btn-ghost">
+              ◆ form a team
+            </Link>
+          )}
         </div>
         {rows.length === 0 ? (
           <div className="ascii-frame p-10 text-center">

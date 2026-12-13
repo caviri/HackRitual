@@ -567,8 +567,14 @@ class TestParticipantProfile:
             headers=get_headers(token),
         )
         participant_id = resp.json()["id"]
-        
-        # Get public info (no auth needed)
+
+        hidden = await client.get(f"/api/participants/{participant_id}")
+        assert hidden.json()["display_name"].startswith("Participant ")
+        assert hidden.json()["affiliation"] is None
+        consent = await client.patch(
+            "/api/me/publication", json={"publish_profile": True}, headers=get_headers(token)
+        )
+        assert consent.status_code == 200
         resp = await client.get(f"/api/participants/{participant_id}")
         assert resp.status_code == status.HTTP_200_OK
         data = resp.json()

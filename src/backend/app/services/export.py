@@ -5,7 +5,9 @@ Run on ARCHIVED state. Writes a single zip that contains:
   - manifest.json     — event meta, sha256s, build info
   - db/app.db         — SQLite snapshot (via sqlite3 backup API for consistency)
   - audit_log.json    — full audit log dump
-  - uploads/...       — every file under UPLOAD_DIR, preserved
+  - uploads/...       — public PNG derivatives
+  - private/...       — originals and submission attachments
+  - scoring/...       — WASM modules
 """
 
 from __future__ import annotations
@@ -13,36 +15,18 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
-import sqlite3
+import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import IO
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models.audit_log import AuditLog
 from app.models.event import Event
-
-
-def _sqlite_snapshot(src_path: str, dst: IO[bytes]) -> None:
-    """Use sqlite3's backup API for a consistent, in-flight-safe snapshot."""
-    tmp_path = src_path + ".export.tmp"
-    src = sqlite3.connect(src_path)
-    bak = sqlite3.connect(tmp_path)
-    try:
-        src.backup(bak)
-    finally:
-        bak.close()
-        src.close()
-    try:
-        with open(tmp_path, "rb") as f:
-            dst.write(f.read())
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+from app.services.backups import DB_ENTRY, asset_paths, snapshot_sqlite, write_member
+from app.utils.files import storage_lock
 
 
 def build_export(db: Session) -> bytes:
@@ -52,7 +36,7 @@ def build_export(db: Session) -> bytes:
     """
     buf = io.BytesIO()
 
-    event = db.query(Event).first()
+    event = db.get(Event, settings.event_id) or db.query(Event).first()
     audit_rows = db.query(AuditLog).order_by(AuditLog.created_at).all()
 
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -71,11 +55,16 @@ def build_export(db: Session) -> bytes:
         ]
         zf.writestr("audit_log.json", json.dumps(audit_payload, indent=2))
 
-        # ── sqlite snapshot
-        db_bytes = io.BytesIO()
-        _sqlite_snapshot(settings.db_path, db_bytes)
-        db_bytes_value = db_bytes.getvalue()
-        zf.writestr("db/app.db", db_bytes_value)
+        # Keep the existing export layout, using the same file inventory as
+        # mid-event snapshots. Each export gets an isolated SQLite copy.
+        with storage_lock, tempfile.TemporaryDirectory(dir=Path(settings.db_path).parent) as work:
+            database = Path(work) / "app.db"
+            snapshot_sqlite(database)
+            db_record = write_member(zf, DB_ENTRY, database)
+            upload_files = [
+                {"path": name.removeprefix("uploads/"), **write_member(zf, name, path)}
+                for name, path in asset_paths()
+            ]
 
         # ── showcase digest + standalone HTML
         # Both live at the root of the zip so a quick "unzip and double-click
@@ -88,24 +77,6 @@ def build_export(db: Session) -> bytes:
         showcase_html_bytes = render_showcase_html(showcase).encode("utf-8")
         zf.writestr("showcase.json", showcase_json_bytes)
         zf.writestr("showcase.html", showcase_html_bytes)
-
-        # ── uploads tree
-        upload_root = Path(settings.upload_dir)
-        upload_files: list[dict[str, object]] = []
-        if upload_root.is_dir():
-            for path in upload_root.rglob("*"):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(upload_root)
-                content = path.read_bytes()
-                zf.writestr(f"uploads/{rel}", content)
-                upload_files.append(
-                    {
-                        "path": str(rel),
-                        "size_bytes": len(content),
-                        "sha256": hashlib.sha256(content).hexdigest(),
-                    }
-                )
 
         # ── manifest, written last so its sha256s cover the contents
         manifest = {
@@ -124,7 +95,7 @@ def build_export(db: Session) -> bytes:
                 "showcase_projects": len(showcase.get("projects", [])),
                 "showcase_participants": len(showcase.get("participants", [])),
             },
-            "db_sha256": hashlib.sha256(db_bytes_value).hexdigest(),
+            "db_sha256": db_record["sha256"],
             "showcase_json_sha256": hashlib.sha256(showcase_json_bytes).hexdigest(),
             "showcase_html_sha256": hashlib.sha256(showcase_html_bytes).hexdigest(),
             "upload_files": upload_files,

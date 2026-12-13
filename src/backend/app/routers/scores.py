@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.middleware.actor import Actor, get_optional_actor
 from app.middleware.auth import require_admin
 from app.models.score import Score
 from app.models.submission import Submission
@@ -26,14 +27,20 @@ from app.schemas.leaderboard import (
 )
 from app.schemas.scores import ScoreCreate, ScoreOverride, ScoreResponse
 from app.services.audit import log_action
-from app.services.event import get_event, load_config
+from app.services.event import get_event, load_config, require_scoring
 from app.services.leaderboard import build_leaderboard
+from app.services.publication import (
+    PublicProfiles,
+    SubmissionAccess,
+    public_breakdown,
+    public_scorer,
+)
 from app.services.scoring_service import active_score, score_submission
 
 router = APIRouter(prefix="/api/submissions", tags=["scores"])
 
 
-def _score_to_response(s: Score) -> ScoreResponse:
+def _score_to_response(s: Score, *, private: bool = True) -> ScoreResponse:
     breakdown: dict[str, float] = {}
     notes = None
     if s.breakdown_json:
@@ -52,10 +59,10 @@ def _score_to_response(s: Score) -> ScoreResponse:
         id=s.id,
         submission_id=s.submission_id,
         score_value=s.score_value,
-        breakdown=breakdown,
-        notes=notes,
+        breakdown=breakdown if private else public_breakdown(s),
+        notes=notes if private else None,
         status=s.status,
-        scorer_version=s.scorer_version,
+        scorer_version=s.scorer_version if private else public_scorer(s.scorer_version),
         scored_at=s.scored_at,
     )
 
@@ -64,17 +71,17 @@ def _score_to_response(s: Score) -> ScoreResponse:
 def list_scores(
     submission_id: str,
     db: Session = Depends(get_db),
+    actor: Actor | None = Depends(get_optional_actor),
 ) -> list[ScoreResponse]:
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
+    access = SubmissionAccess.for_actor(db, actor)
+    access.get(submission_id)
     rows = (
         db.query(Score)
         .filter(Score.submission_id == submission_id)
         .order_by(Score.scored_at.desc().nullslast())
         .all()
     )
-    return [_score_to_response(s) for s in rows]
+    return [_score_to_response(s, private=access.admin) for s in rows]
 
 
 @router.post(
@@ -88,6 +95,7 @@ def create_score(
     db: Session = Depends(get_db),
     admin: User = Depends(require_admin),
 ) -> ScoreResponse:
+    require_scoring(db)
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
@@ -121,6 +129,8 @@ def create_score(
         scored_at=datetime.utcnow(),
     )
     db.add(row)
+    db.flush()
+    log_action(db, "score.created", actor_id=admin.id, target_type="score", target_id=row.id)
     db.commit()
     db.refresh(row)
     return _score_to_response(row)
@@ -130,15 +140,15 @@ def create_score(
 def get_active_score(
     submission_id: str,
     db: Session = Depends(get_db),
+    actor: Actor | None = Depends(get_optional_actor),
 ) -> ScoreResponse:
-    """The current headline score for a submission (the most recent one)."""
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
+    """The current headline score, without private judge notes."""
+    access = SubmissionAccess.for_actor(db, actor)
+    access.get(submission_id)
     s = active_score(db, submission_id)
     if not s:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not scored yet")
-    return _score_to_response(s)
+    return _score_to_response(s, private=access.admin)
 
 
 score_id_router = APIRouter(prefix="/api/scores", tags=["scores"])
@@ -152,9 +162,11 @@ def delete_score(
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
 ) -> None:
+    require_scoring(db)
     s = db.get(Score, score_id)
     if not s:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "score not found")
+    log_action(db, "score.deleted", actor_id=_admin.id, target_type="score", target_id=s.id)
     db.delete(s)
     db.commit()
 
@@ -173,9 +185,12 @@ def rescore_submission(
     admin: User = Depends(require_admin),
 ) -> ScoreResponse:
     """Re-run the default scorer for a submission. Replaces its auto score."""
+    require_scoring(db)
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "submission not found")
+    if sub.status == "withdrawn":
+        raise HTTPException(409, "Cannot score withdrawn work.")
     row = score_submission(db, submission_id)
     log_action(
         db,
@@ -201,6 +216,7 @@ def override_score(
     admin: User = Depends(require_admin),
 ) -> ScoreResponse:
     """Manually adjust a score's value/status. Logged with a reason."""
+    require_scoring(db)
     s = db.get(Score, score_id)
     if not s:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "score not found")
@@ -245,12 +261,13 @@ def get_leaderboard(
     rows = build_leaderboard(
         db, event.id, mode=mode, track_id=track, limit=limit
     )
+    profiles = PublicProfiles(db)
     entries = [
         LeaderboardEntry(
             rank=i + 1,
             participant=LeaderboardParticipant(
                 id=r.participant.id,
-                display_name=r.participant.display_name,
+                display_name=profiles.name(r.participant),
                 type=r.participant.type,
             ),
             score=r.score,

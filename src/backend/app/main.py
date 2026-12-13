@@ -45,13 +45,13 @@ async def _auto_transition_loop(interval_seconds: int = 60) -> None:
 
     from app.database import SessionLocal
     from app.services.audit import log_action
-    from app.services.event import get_event, next_auto_state
+    from app.services.event import event_for_write, next_auto_state
 
     while True:
         try:
             await asyncio.sleep(interval_seconds)
             with SessionLocal() as db:
-                event = get_event(db)
+                event = event_for_write(db)
                 # The event record owns the dates — admins edit them in the
                 # panel; the env vars only seeded the record on first boot.
                 target = next_auto_state(
@@ -112,8 +112,10 @@ async def _cleanup_loop(interval_seconds: int = 3600) -> None:
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from app.config import settings
     from app.database import SessionLocal
-    from app.models.event import Event
+    from app.services.event import ensure_event
+    from app.utils.files import migrate_private_uploads
 
+    migrate_private_uploads()
     logger.info(
         "HackRitual starting",
         extra={
@@ -126,22 +128,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     db = SessionLocal()
     try:
-        # ---- Seed Event record ----------------------------------------
-        event = db.get(Event, settings.event_id)
-        if event is None:
-            event = Event(
-                id=settings.event_id,
-                title=settings.event_title,
-                type=settings.event_type,
-                state="DRAFT",
-                start_at=settings.event_start,
-                end_at=settings.event_end,
-            )
-            db.add(event)
-            db.commit()
-            logger.info("Event record created", extra={"event_id": settings.event_id})
-        else:
-            logger.info("Event record exists", extra={"event_id": settings.event_id})
+        ensure_event(db)
 
         # ---- Seed admin users (create or promote) ---------------------
         from app.services.seeder import seed_admin_users
@@ -185,7 +172,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.enable_worker:
         cleanup_task = asyncio.create_task(_cleanup_loop())
 
+    backup_task = None
+    backup_stop = asyncio.Event()
+    if settings.enable_worker and settings.backup_interval_minutes and not settings.demo_stages:
+        from app.services.backups import backup_loop
+
+        backup_task = asyncio.create_task(backup_loop(backup_stop))
+
     yield
+
+    if backup_task is not None:
+        backup_stop.set()
+        await backup_task
 
     if cleanup_task is not None:
         cleanup_task.cancel()
@@ -305,17 +303,23 @@ def create_app() -> FastAPI:
         public_router as applications_router,
     )
     from app.routers.auth import router as auth_router
+    from app.routers.awards import admin_router as admin_awards_router
+    from app.routers.awards import router as awards_router
+    from app.routers.backups import router as backups_router
     from app.routers.event import admin_router as event_admin_router
     from app.routers.event import public_router as event_router
     from app.routers.exports import admin_export_router
     from app.routers.exports import router as exports_router
     from app.routers.health import router as health_router
     from app.routers.logs import router as logs_router
+    from app.routers.me import portrait_router
     from app.routers.me import router as me_router
     from app.routers.metrics import admin_metrics_router, privacy_router
     from app.routers.pages import router as pages_router
+    from app.routers.pages import shell_router as page_shell_router
     from app.routers.participants import router as participants_router
     from app.routers.phases import router as phases_router
+    from app.routers.presets import router as preset_router
     from app.routers.projects import (
         admin_submissions_router,
         submissions_router,
@@ -326,6 +330,7 @@ def create_app() -> FastAPI:
     from app.routers.queue import admin_queue_router
     from app.routers.repos import feed_router as repos_feed_router
     from app.routers.repos import router as repos_router
+    from app.routers.roster import router as roster_router
     from app.routers.scaffold import router as scaffold_router
     from app.routers.scores import (
         admin_scores_router,
@@ -343,6 +348,9 @@ def create_app() -> FastAPI:
 
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(awards_router)
+    app.include_router(admin_awards_router)
+    app.include_router(backups_router)
     app.include_router(users_router)
     app.include_router(announcements_router)
     app.include_router(announcements_admin_router)
@@ -352,9 +360,12 @@ def create_app() -> FastAPI:
     app.include_router(scaffold_router)
     app.include_router(event_router)
     app.include_router(event_admin_router)
+    app.include_router(preset_router)
     app.include_router(tracks_router)
     app.include_router(phases_router)
+    app.include_router(roster_router)
     app.include_router(pages_router)
+    app.include_router(page_shell_router)
     app.include_router(projects_router)
     app.include_router(submissions_router)
     app.include_router(admin_submissions_router)
@@ -362,6 +373,7 @@ def create_app() -> FastAPI:
     app.include_router(exports_router)
     app.include_router(admin_export_router)
     app.include_router(me_router)
+    app.include_router(portrait_router)
     app.include_router(agents_router)
     app.include_router(agent_self_router)
     app.include_router(agent_admin_router)
@@ -382,13 +394,15 @@ def create_app() -> FastAPI:
     app.include_router(privacy_router)
 
     # ---------------------------------------------------------------- #
-    # Uploaded files (server-side dithered images) served at /uploads/*
-    # Created here so files written later (uploads, demo seed) are served
-    # without a restart.
+    # Only server-rendered derivatives belong on the public mount.
     # ---------------------------------------------------------------- #
-    from app.config import settings as _s
-    os.makedirs(_s.upload_dir, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=_s.upload_dir), name="uploads")
+    from app.middleware.uploads import PublicImages, UploadLimitMiddleware, storage_full_response
+    from app.utils.files import InsufficientStorage
+
+    app.add_middleware(UploadLimitMiddleware)
+    app.add_exception_handler(InsufficientStorage, storage_full_response)
+    os.makedirs(settings.upload_dir, exist_ok=True)
+    app.mount("/uploads", PublicImages(directory=settings.upload_dir), name="uploads")
 
     # ---------------------------------------------------------------- #
     # Scaffold companion UI (dev tool — mounted before Next.js catch-all)
@@ -420,6 +434,7 @@ def create_app() -> FastAPI:
         ),
         os.path.join(_here, "..", "..", "static"),
     )
+    app.state.static_dir = static_dir
     if os.path.isdir(static_dir):
         app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
         logger.info("Serving frontend static files", extra={"static_dir": static_dir})
